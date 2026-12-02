@@ -75,6 +75,14 @@ class NkraneTranslator:
                     "reinstall the package or pass noun_vocab_paths explicitly")
             self._vocab[lang] = vocab
         self.bundled_vocab_path = paths.get("en")
+        # pre-warm the detector and protect list so the first request does not
+        # absorb the ~1s spaCy/model load
+        try:
+            self._get_detector()
+            if self.use_protect_list:
+                self._get_protect()
+        except Exception as e:
+            print(f"[nkrane] prewarm warning: {e}")
         return self
 
     def _get_detector(self):

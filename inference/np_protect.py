@@ -14,10 +14,16 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Tuple
 
-# dependencies meaning "this token is a verbal argument" i.e. noun-like
+# dependencies meaning "this token is a noun/term in a noun phrase"
 NOUN_DEPS = {
     "nsubj", "nsubjpass", "obj", "dobj", "iobj", "pobj", "attr", "nmod",
     "appos", "compound", "npmod", "conj", "flat", "fixed", "nummod", "obl", "expl",
+}
+# the subset that unambiguously marks a gerund/participle as noun-like; "conj" is
+# excluded because it is ambiguous between noun and verb coordination
+GERUND_ARG_DEPS = {
+    "nsubj", "nsubjpass", "obj", "dobj", "iobj", "pobj", "attr", "nmod",
+    "appos", "oprd", "npmod",
 }
 # dependencies meaning "this token IS the verb"
 VERB_DEPS = {"ROOT", "aux", "auxpass", "acomp", "xcomp", "ccomp", "advcl",
@@ -35,8 +41,10 @@ def is_noun_position(tok) -> bool:
         return False
     if tok.dep_ in VERB_DEPS:
         return False
-    # a gerund/participle/adjective acting as a verbal argument is noun-like
-    if tok.dep_ in NOUN_DEPS and tok.pos_ in ("VERB", "ADJ", "X", "NUM"):
+    # A gerund/participle counts as a noun only in an unambiguous argument slot.
+    # "conj" is deliberately excluded: it can conjoin nouns or verbs, and
+    # "caring for and managing bee colonies" must not bracket "managing".
+    if tok.dep_ in GERUND_ARG_DEPS and tok.pos_ in ("VERB", "ADJ", "X", "NUM"):
         return True
     return False
 
@@ -60,6 +68,21 @@ _PUNCT = ".,;:!?\"'()[]{}<>"
 
 def _norm(tok_text: str) -> str:
     return tok_text.lower().strip(_PUNCT)
+
+
+def _bracketed_token_indices(doc) -> set:
+    """Token indices that sit inside an existing <...> span."""
+    inside = set()
+    depth = 0
+    for i, t in enumerate(doc):
+        if depth > 0:
+            inside.add(i)
+        tx = t.text
+        if tx.startswith("<"):
+            depth += 1
+        if tx.endswith(">"):
+            depth = max(0, depth - 1)
+    return inside
 
 
 class ProtectListMarker:
@@ -112,8 +135,10 @@ class ProtectListMarker:
         terms = self.terms
         hits = []
         used = set()
+        # never bracket inside an existing <...> span: that would nest brackets
+        already = _bracketed_token_indices(doc)
         for i in range(n):
-            if i in used or not norm[i]:
+            if i in used or i in already or not norm[i]:
                 continue
             for cand in self._ngrams(norm, i, n):
                 if cand not in terms:
