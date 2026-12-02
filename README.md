@@ -79,7 +79,11 @@ info["translation"]          # brackets dropped by default
 info["raw"]                  # generation before bracket policy is applied
 ```
 
-Auto-bracketing runs on `en2tw` only. The marker model is English-specific; for `tw2en` supply an equivalent Twi marker and extend `auto_bracket_directions`.
+Auto-bracketing runs on `en2tw` only — the noun-phrase detector is English-specific. For `tw2en` supply an equivalent Twi detector and extend `auto_bracket_directions`.
+
+Detection quality is deliberately strict: bare common nouns ("practice"), adverbial spans
+("most commonly honey bees") and junk chunks are dropped, so only genuine terms get bracketed.
+The trade-off is recall — gerund subjects like "Beekeeping" are tagged VERB by spaCy and will not be caught.
 
 **Why this exists:** this model is much stronger on general prose than on specialised terminology (finance, legal, medical, technical). Bracketing is the recommended pattern for domain-specific text.
 
@@ -91,9 +95,12 @@ Auto-bracketing runs on `en2tw` only. The marker model is English-specific; for 
 pip install -r requirements.txt
 ```
 
-Needs Python 3.10+, `torch` and `transformers`. Noun-phrase detection uses
-[`ghanaopenai/nkrane-mt-marker-en`](https://huggingface.co/ghanaopenai/nkrane-mt-marker-en),
-which downloads with everything else on first use.
+Needs Python 3.10+, `torch`, `transformers` and `spacy`. The English parser
+model is fetched on first use:
+
+```bash
+python -m spacy download en_core_web_sm
+```
 
 ---
 

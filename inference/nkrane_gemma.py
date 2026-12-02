@@ -20,7 +20,6 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 # Noun-phrase vocabulary bundled with the package. Users never need to point at
 # a file; it is resolved relative to this module.
 BUNDLED_VOCAB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab", "nouns_en.txt")
-DEFAULT_MARKER_REPO = "ghanaopenai/nkrane-mt-marker-en"
 
 DIRECTIONS = ("en2tw", "tw2en")
 
@@ -37,11 +36,10 @@ class NkraneTranslator:
     dtype: str = "bfloat16"
     attn_implementation: str = "sdpa"
     noun_vocab_paths: Optional[Dict[str, str]] = None   # None -> bundled vocabulary
-    marker_repo: str = DEFAULT_MARKER_REPO
     max_new_tokens: int = 128
     drop_tags: bool = True
     auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
-    _marker: object = field(default=None, repr=False, init=False)
+    _detector: object = field(default=None, repr=False, init=False)
     _model: object = field(default=None, repr=False, init=False)
     _tok: object = field(default=None, repr=False, init=False)
     _vocab: Dict[str, Set[str]] = field(default_factory=dict, repr=False, init=False)
@@ -75,16 +73,15 @@ class NkraneTranslator:
         self.bundled_vocab_path = paths.get("en")
         return self
 
-    def _get_marker(self):
-        if self._marker is None:
-            from inference.np_marker import NounPhraseMarker
-            dev = self.device if (self.device or "").startswith("cuda") else "cpu"
-            self._marker = NounPhraseMarker(model_repo=self.marker_repo, device=dev).load()
-        return self._marker
+    def _get_detector(self):
+        if self._detector is None:
+            from inference.np_spacy import SpacyNounPhraseDetector
+            self._detector = SpacyNounPhraseDetector().load()
+        return self._detector
 
     def detect_noun_phrases(self, text: str) -> Tuple[str, List[str]]:
-        """Bracket the noun phrases the marker model flags in `text`."""
-        return self._get_marker().mark(text)
+        """Bracket the real noun phrases in `text` (filtered spaCy chunks)."""
+        return self._get_detector().mark(text)
 
 
     @staticmethod
