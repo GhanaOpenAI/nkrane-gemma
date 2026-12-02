@@ -45,7 +45,6 @@ class VllmTranslator:
     max_new_tokens: int = 128
     _llm: object = field(default=None, repr=False, init=False)
     _tok: object = field(default=None, repr=False, init=False)
-    _nlp: object = field(default=None, repr=False, init=False)
     _vocab: Dict[str, object] = field(default_factory=dict, repr=False, init=False)
 
     # ---------- setup ----------
@@ -87,27 +86,7 @@ class VllmTranslator:
         return out
 
     # ---------- noun phrases / auto bracketing ----------
-    def _get_nlp(self):
-        if self._nlp is None:
-            import spacy
-            self._nlp = spacy.load("en_core_web_sm", disable=["ner", "lemmatizer"])
-        return self._nlp
 
-    def noun_phrases(self, text: str, max_words: int = 5) -> List[str]:
-        nlp = self._get_nlp()
-        out = []
-        for nc in nlp(text).noun_chunks:
-            toks = list(nc)
-            i = 0
-            while i < len(toks) and (toks[i].pos_ == "DET"
-                                    or toks[i].text.lower() in {"of", "the", "a", "an", "and", "or"}):
-                i += 1
-            if i >= len(toks):
-                continue
-            phrase = " ".join(t.text for t in toks[i:]).strip()
-            if phrase and len(phrase.split()) <= max_words:
-                out.append(phrase)
-        return out
 
     def auto_bracket(self, text: str) -> Tuple[str, List[str]]:
         seen = self._vocab.get("en", set())

@@ -38,11 +38,9 @@ class NkraneTranslator:
     attn_implementation: str = "sdpa"
     noun_vocab_paths: Optional[Dict[str, str]] = None   # None -> bundled vocabulary
     marker_repo: str = DEFAULT_MARKER_REPO
-    use_marker: bool = True
     max_new_tokens: int = 128
     drop_tags: bool = True
     auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
-    _nlp: object = field(default=None, repr=False, init=False)
     _marker: object = field(default=None, repr=False, init=False)
     _model: object = field(default=None, repr=False, init=False)
     _tok: object = field(default=None, repr=False, init=False)
@@ -86,27 +84,8 @@ class NkraneTranslator:
 
     def detect_noun_phrases(self, text: str) -> Tuple[str, List[str]]:
         """Bracket the noun phrases the marker model flags in `text`."""
-        if not self.use_marker:
-            return self._spacy_fallback(text)
         return self._get_marker().mark(text)
 
-    def _spacy_fallback(self, text: str) -> Tuple[str, List[str]]:
-        nlp = self._get_nlp()
-        out = []
-        for nc in nlp(text).noun_chunks:
-            toks = list(nc)
-            i = 0
-            while i < len(toks) and (toks[i].pos_ == "DET"
-                                     or toks[i].text.lower() in {"of", "the", "a", "an", "and", "or"}):
-                i += 1
-            if i >= len(toks):
-                continue
-            phrase = " ".join(t.text for t in toks[i:]).strip()
-            if phrase:
-                out.append(phrase)
-        if not out:
-            return text, []
-        return " ".join("<%s>" % p for p in out), out
 
     @staticmethod
     def _load_vocab(path: str, min_count: int = 1) -> Set[str]:
@@ -130,33 +109,7 @@ class NkraneTranslator:
         return self._vocab
 
     # ---------- noun chunking / auto bracketing ----------
-    def _get_nlp(self):
-        if self._nlp is None:
-            import spacy
-            self._nlp = spacy.load("en_core_web_sm", disable=["ner", "lemmatizer"])
-        return self._nlp
 
-    def noun_phrases(self, text: str, max_words: int = 5) -> List[str]:
-        """English noun phrases with determiners stripped.
-
-        Uses a spaCy English parser. There is no reliable Twi parser available,
-        so noun-phrase detection is only trustworthy on English input.
-        """
-        nlp = self._get_nlp()
-        doc = nlp(text)
-        out = []
-        for nc in doc.noun_chunks:
-            toks = list(nc)
-            i = 0
-            while i < len(toks) and (toks[i].pos_ == "DET"
-                                    or toks[i].text.lower() in {"of", "the", "a", "an", "and", "or"}):
-                i += 1
-            if i >= len(toks):
-                continue
-            phrase = " ".join(t.text for t in toks[i:]).strip()
-            if phrase and len(phrase.split()) <= max_words:
-                out.append(phrase)
-        return out
 
     def auto_bracket(self, text: str) -> Tuple[str, List[str]]:
         """Mark noun phrases in `text`, then keep brackets only on those that

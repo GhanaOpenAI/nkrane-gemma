@@ -79,7 +79,7 @@ info["translation"]          # brackets dropped by default
 info["raw"]                  # generation before bracket policy is applied
 ```
 
-Auto-bracketing runs on `en2tw` only, because noun-phrase chunking requires a parser and there is no reliable Twi parser available. For `tw2en` supply your own chunker and extend `auto_bracket_directions` if you need it.
+Auto-bracketing runs on `en2tw` only. The marker model is English-specific; for `tw2en` supply an equivalent Twi marker and extend `auto_bracket_directions`.
 
 **Why this exists:** this model is much stronger on general prose than on specialised terminology (finance, legal, medical, technical). Bracketing is the recommended pattern for domain-specific text.
 
@@ -91,12 +91,9 @@ Auto-bracketing runs on `en2tw` only, because noun-phrase chunking requires a pa
 pip install -r requirements.txt
 ```
 
-Needs Python 3.10+, `torch`, `transformers`, and `spacy` (for noun-phrase chunking).
-The `spacy` English model is fetched on first use:
-
-```bash
-python -m spacy download en_core_web_sm
-```
+Needs Python 3.10+, `torch` and `transformers`. Noun-phrase detection uses
+[`ghanaopenai/nkrane-mt-marker-en`](https://huggingface.co/ghanaopenai/nkrane-mt-marker-en),
+which downloads with everything else on first use.
 
 ---
 
