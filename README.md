@@ -110,6 +110,47 @@ Chinese is not an exposed direction. It appears in the training data only, as ex
 
 ---
 
+## Production deployment (vLLM)
+
+For high-throughput serving, run the same models through vLLM's engine
+(paged attention + continuous batching) instead of the default HF backend.
+The endpoints, auto-bracketing and bracket policy are identical.
+
+```bash
+pip install -r requirements-vllm.txt
+python -m spacy download en_core_web_sm
+
+python deploy/vllm_server.py --model ghanaopenai/nkrane-gemma-twi-en --port 8000
+```
+
+```bash
+curl localhost:8000/translate -H 'Content-Type: application/json' -d '{
+  "text": "The statutory instrument was gazetted yesterday.",
+  "direction": "en2tw",
+  "keep_brackets": false
+}'
+```
+
+In Python, `VllmTranslator` is a drop-in for `NkraneTranslator`:
+
+```python
+from inference.vllm_translator import VllmTranslator as NkraneTranslator
+
+tr = NkraneTranslator(model_repo="ghanaopenai/nkrane-gemma-twi-en").load()
+tr.translate("God so loved the world.", direction="en2tw")
+
+# batch many sentences in one engine call
+tr.translate_many(["text one.", "text two."], direction="en2tw")
+```
+
+It also exposes an OpenAI-compatible `/v1/chat/completions` endpoint, and there
+is a serverless Modal variant in `deploy/modal_vllm.py`.
+
+Full details — GPU sizing, tuning, the expanded-vocab caveat — in
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+---
+
 ## License
 
 Code: MIT. Model weights and data: CC-BY-NC-4.0, subject to upstream licences.

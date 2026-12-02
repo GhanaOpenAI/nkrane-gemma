@@ -1,0 +1,7 @@
+vllm==0.31.0
+torch
+transformers
+spacy==3.8.18
+fastapi
+uvicorn
+pydantic

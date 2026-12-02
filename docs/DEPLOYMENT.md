@@ -1,0 +1,106 @@
+# Production deployment
+
+Two backends ship in this repo. They expose the **same** endpoints, the same
+auto-bracketing, and the same bracket policy — only the inference engine differs.
+
+| Backend | Module | When to use |
+|---|---|---|
+| HF (default) | `inference/nkrane_gemma.py` | Simple, one request at a time, demos |
+| **vLLM** | `inference/vllm_translator.py` | **Production** — paged attention, continuous batching, high throughput |
+
+---
+
+## Option 1 — vLLM standalone server (recommended for production)
+
+```bash
+pip install -r requirements-vllm.txt
+python -m spacy download en_core_web_sm
+
+python deploy/vllm_server.py \
+  --model ghanaopenai/nkrane-gemma-twi-en \
+  --port 8000
+```
+
+Exposes both our endpoints and an OpenAI-compatible surface.
+
+```bash
+# our endpoint
+curl localhost:8000/translate -H 'Content-Type: application/json' -d '{
+  "text": "The statutory instrument was gazetted yesterday.",
+  "direction": "en2tw",
+  "keep_brackets": false
+}'
+
+# OpenAI-compatible
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Translate to Twi: God so loved the world."}]
+}'
+```
+
+Client code:
+
+```python
+from inference.vllm_translator import VllmTranslator
+
+tr = VllmTranslator(model_repo="ghanaopenai/nkrane-gemma-twi-en").load()
+
+# single
+tr.translate("God so loved the world.", direction="en2tw")
+
+# batch — one engine call, much cheaper than N round trips
+tr.translate_many(["text one.", "text two.", "text three."], direction="en2tw")
+```
+
+### Using it in your own app
+
+`VllmTranslator` is a drop-in for `NkraneTranslator`:
+
+```python
+# from inference.nkrane_gemma import NkraneTranslator      # HF backend
+from inference.vllm_translator import VllmTranslator as NkraneTranslator
+```
+
+---
+
+## Option 2 — vLLM on Modal (serverless)
+
+```bash
+pip install modal
+modal token new
+
+modal deploy deploy/modal_vllm.py
+```
+
+Scales to zero after 5 minutes idle, so you are not billed while nobody is
+using it. Same endpoints as the standalone server.
+
+---
+
+## GPU sizing
+
+| Model | Size | VRAM needed (weights + KV cache) |
+|---|---|---|
+| `nkrane-gemma-twi-en` | ~1B bf16 | ~4 GB, plus KV cache |
+
+A single A10G or T4 is plenty. Scale horizontally behind a load balancer for
+throughput; the service is stateless between requests apart from the loaded binder.
+
+## Tuning knobs
+
+| Setting | Default | Notes |
+|---|---|---|
+| `max_model_len` | 1024 | Raise only if your inputs are longer; KV cache grows linearly |
+| `gpu_memory_utilization` | 0.85 | Fraction of VRAM vLLM may use |
+| `enforce_eager` | `False` | Set `True` if you hit CUDA graph capture issues |
+| batching | automatic | vLLM batches concurrent requests itself; no batching code needed |
+
+## Caveats
+
+- **Expanded vocabulary.** This checkpoint ships a tokenizer with 262,746 tokens
+  versus Gemma-3's 262,144, with resized embeddings. vLLM sizes its embedding
+  table from the model config so this works, but it is the one thing to
+  smoke-test when swapping in a new checkpoint.
+- **Greedy decoding.** These endpoints set `temperature=0` and stop on
+  `<end_of_turn>`, matching how the model was evaluated.
+- `requirements-vllm.txt` is heavier than `requirements.txt`; install it only
+  where you actually run inference.
