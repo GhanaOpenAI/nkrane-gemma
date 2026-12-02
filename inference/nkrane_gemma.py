@@ -12,9 +12,14 @@ Two bracket policies for the OUTPUT:
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+# Noun-phrase vocabulary bundled with the package. Users never need to point at
+# a file; it is resolved relative to this module.
+BUNDLED_VOCAB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab", "nouns_en.txt")
 
 DIRECTIONS = ("en2tw", "tw2en")
 
@@ -30,7 +35,7 @@ class NkraneTranslator:
     device: str = "cuda:0"
     dtype: str = "bfloat16"
     attn_implementation: str = "sdpa"
-    noun_vocab_paths: Optional[Dict[str, str]] = None
+    noun_vocab_paths: Optional[Dict[str, str]] = None   # None -> bundled vocabulary
     max_new_tokens: int = 128
     drop_tags: bool = True
     auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
@@ -53,21 +58,26 @@ class NkraneTranslator:
             self.model_repo, dtype=dtype, device_map=self.device,
             attn_implementation=self.attn_implementation)
         self._model.eval()
-        if self.noun_vocab_paths:
-            self._vocab = {k: self._load_vocab(v) for k, v in self.noun_vocab_paths.items()}
+        paths = self.noun_vocab_paths or {"en": BUNDLED_VOCAB}
+        self._vocab = {}
+        for lang, path in paths.items():
+            vocab = self._load_vocab(path)
+            if not vocab and lang == "en" and path == BUNDLED_VOCAB:
+                raise FileNotFoundError(
+                    f"bundled noun vocabulary missing at {BUNDLED_VOCAB}; "
+                    "reinstall the package or pass noun_vocab_paths explicitly")
+            self._vocab[lang] = vocab
+        self.bundled_vocab_path = paths.get("en")
         return self
 
     @staticmethod
     def _load_vocab(path: str) -> Set[str]:
         out = set()
-        try:
-            with open(path, encoding="utf-8") as f:
-                for line in f:
-                    term = line.split("\t")[0].strip().lower()
-                    if term:
-                        out.add(term)
-        except FileNotFoundError:
-            pass
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                term = line.split("\t")[0].strip().lower()
+                if term:
+                    out.add(term)
         return out
 
     @property
@@ -211,18 +221,13 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="nkrane-gemma translator")
     ap.add_argument("--model", default="ghanaopenai/nkrane-gemma-twi-en")
     ap.add_argument("--direction", default="en2tw", choices=DIRECTIONS)
-    ap.add_argument("--noun-vocab", default=None, help="tsv: phrase<TAB>count  (per language, repeatable)")
-    ap.add_argument("--keep-tags", action="store_true", help="keep <brackets> in the output")
-    ap.add_argument("--no-auto-bracket", action="store_true")
+    ap.add_argument("--keep-tags", action="store_true",
+                    help="keep <brackets> in the output (default: drop them)")
+    ap.add_argument("--no-auto-bracket", action="store_true",
+                    help="disable automatic bracketing of unseen terminology")
     ap.add_argument("--text", required=True)
     a = ap.parse_args()
 
-    vocab_paths = None
-    if a.noun_vocab:
-        vocab_paths = {"en": a.noun_vocab}
-
-    tr = NkraneTranslator(
-        model_repo=a.model, noun_vocab_paths=vocab_paths,
-        drop_tags=not a.keep_tags).load()
+    tr = NkraneTranslator(model_repo=a.model, drop_tags=not a.keep_tags).load()
     print(tr.translate(a.text, direction=a.direction,
                        auto_bracket=not a.no_auto_bracket, return_info=True))

@@ -1,97 +1,115 @@
 # nkrane-gemma
 
-Training, data-preparation and inference code for Ghana NLP Gemma MT models (`nkrane-gemma-*`).
+Ghana NLP Gemma translation models — code, noun vocabulary, and inference utilities.
 
-One repo, one set of tooling, many language pairs. The first released model is
-`ghanaopenai/nkrane-gemma-twi-en` (Twi ↔ English).
+- Model: [`ghanaopenai/nkrane-gemma-twi-en`](https://huggingface.co/ghanaopenai/nkrane-gemma-twi-en)
+- Data: [`ghanaopenai/nkrane-gemma-twi-en-data`](https://huggingface.co/datasets/ghanaopenai/nkrane-gemma-twi-en-data)
+- Live demo: [`ghanaopenai/gemma-twi-demo`](https://huggingface.co/spaces/ghanaopenai/gemma-twi-demo)
 
-## Layout
+---
 
+## Quickstart
+
+```bash
+pip install -r requirements.txt
 ```
-training/     train loop, checkpoint/resume, dual chrF+val-loss early stopping
-data_prep/    bracketing, chunk grouping, coverage-based tiny subset selection
-inference/    translator library with auto-bracketing + bracket output policy
-nouns/        English noun-phrase vocabulary from the training data (en->tw only)
-models/       per-model metadata (prompt format, vocab files, notes)
-docs/         methodology notes
-```
-
-## Quick start — inference
 
 ```python
 from inference.nkrane_gemma import NkraneTranslator
 
-tr = NkraneTranslator(
-    model_repo="ghanaopenai/nkrane-gemma-twi-en",
-    noun_vocab_paths={"en": "nouns/nouns_en.txt"},
-    drop_tags=True,      # default: <brackets> are removed from the output
-).load()
+tr = NkraneTranslator(model_repo="ghanaopenai/nkrane-gemma-twi-en").load()
 
-# In-domain text: translated normally.
+# English -> Twi
 tr.translate("God so loved the world that he gave his only Son.", direction="en2tw")
+# -> Onyankopɔn dɔ wiase araa ma ɔde ne ba koro no mae.
 
-# Domain-specific text: unseen terms are auto-bracketed first, so the model
-# copies them through instead of mistranslating them.
-info = tr.translate(
-    "The <World Bank> approved a new <statutory declaration> on <inflation> targets.",
-    direction="en2tw",
-    return_info=True,
-)
-print(info["auto_bracketed"])   # terms that were bracketed automatically
-print(info["translation"])      # brackets dropped -> natural code-switching
+# Twi -> English
+tr.translate("Onyankopɔn dɔ wiase arama ma ɔmaa ne Ba.", direction="tw2en")
 ```
 
-### Direction support for auto-bracketing
+That's all — the task prefix and the noun vocabulary are handled for you.
 
-Auto-bracketing needs real noun-phrase chunking, which requires a parser. We have
-a reliable one for **English only** — there is no Twi NP chunker available, and
-running an English parser over Twi text yields verbs and function words rather
-than noun phrases.
-
-So auto-bracketing is **enabled for `en2tw` only** by default
-(`auto_bracket_directions=("en2tw",)`). For `tw2en` it is skipped; callers who
-want it must supply their own chunker/vocabulary and extend that tuple.
-
-### Bracket output policy
-
-| `drop_tags` | Result |
-|---|---|
-| `True` (default) | Brackets removed from the output. Unknown terms surface as **natural code-switched English** inside the Twi sentence. |
-| `False` | Brackets kept, so you can substitute each span from your own dictionary. |
-
-```python
-# keep brackets for dictionary substitution
-out = tr.translate(text, direction="en2tw", drop_tags=False,
-                   glossary={"World Bank": "...", "inflation": "..."})
-```
-
-### CLI
+Command line:
 
 ```bash
 python inference/nkrane_gemma.py \
   --model ghanaopenai/nkrane-gemma-twi-en \
   --direction en2tw \
-  --noun-vocab nouns/nouns_en.txt \
-  --text "The <World Bank> approved a new <statutory declaration>."
+  --text "God so loved the world that he gave his only Son."
 ```
 
-## Data provenance
+---
 
-The released Twi model was trained on
-[`ghanaopenai/nkrane-gemma-twi-en-data`](https://huggingface.co/datasets/ghanaopenai/nkrane-gemma-twi-en-data).
+## Bracket output
 
-**87% of that corpus is synthetic** (LLM-generated Twi↔English parallel sentences); ~13% is human-translated (JW publications, Bible). The `source_repo` column records per-row provenance. `nouns/nouns_en.txt` (423,926 phrases) was extracted from that same mixed corpus — treat it as a coverage guard, not a curated Twi lexicon. A Twi-side list was generated too but discarded: with no Twi parser it captured mostly verbs and particles, which would have caused wrong bracketing.
+Bracket behaviour is the one thing worth knowing about.
 
-## Training
+| Setting | Result |
+|---|---|
+| `drop_tags=True` **(default)** | Brackets removed from the output. Unseen terms surface as **natural code-switched English** inside the Twi sentence. |
+| `drop_tags=False` | Brackets kept, so you can substitute each span from your own dictionary. |
+
+```python
+# keep brackets, then substitute from your glossary
+out = tr.translate(
+    "The World Bank approved a new statutory declaration on inflation targets.",
+    direction="en2tw",
+    drop_tags=False,
+    glossary={"statutory declaration": "<correct Twi term>"},
+)
+```
+
+---
+
+## Automatic bracketing
+
+For **English → Twi**, any English noun phrase in your input that is **not** in the 423,926-phrase vocabulary extracted from this model's training data gets wrapped in angle brackets before translation. The model then copies that span through instead of mistranslating it.
+
+Phrases that *are* in the vocabulary are left alone and translated normally — known words are never bracketed.
+
+```python
+info = tr.translate(
+    "The statutory instrument was gazetted after the court issued an interlocutory injunction.",
+    direction="en2tw",
+    return_info=True,
+)
+
+info["auto_bracketed"]       # ['statutory instrument', 'interlocutory injunction']
+info["translation"]          # brackets dropped by default
+info["raw"]                  # generation before bracket policy is applied
+```
+
+Auto-bracketing runs on `en2tw` only, because noun-phrase chunking requires a parser and there is no reliable Twi parser available. For `tw2en` supply your own chunker and extend `auto_bracket_directions` if you need it.
+
+**Why this exists:** this model is much stronger on general prose than on specialised terminology (finance, legal, medical, technical). Bracketing is the recommended pattern for domain-specific text.
+
+---
+
+## Installation
 
 ```bash
-./training/run_twi_en_train.sh
+pip install -r requirements.txt
 ```
 
-The trainer does per-config/per-direction proportional sampling, dual-signal early
-stopping (chrF **and** validation loss must both be stagnant), and saves full
-optimizer/scheduler/RNG/sampler state so resumes are exact.
+Needs Python 3.10+, `torch`, `transformers`, and `spacy` (for noun-phrase chunking).
+The `spacy` English model is fetched on first use:
+
+```bash
+python -m spacy download en_core_web_sm
+```
+
+---
+
+## Supported models
+
+| Model | Directions |
+|---|---|
+| `ghanaopenai/nkrane-gemma-twi-en` | `en2tw`, `tw2en` |
+
+Chinese is not an exposed direction. It appears in the training data only, as extra signal for the English↔Twi mapping.
+
+---
 
 ## License
 
-Code: MIT. Data and model weights: CC-BY-NC-4.0, subject to upstream licences.
+Code: MIT. Model weights and data: CC-BY-NC-4.0, subject to upstream licences.
