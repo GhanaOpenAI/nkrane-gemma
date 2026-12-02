@@ -109,9 +109,10 @@ class NkraneTranslator:
         return " ".join("<%s>" % p for p in out), out
 
     @staticmethod
-    def _load_vocab(path: str, min_count: int = 3) -> Set[str]:
-        """Read `phrase<TAB>count` and drop anything seen fewer than min_count
-        times in the training corpus."""
+    def _load_vocab(path: str, min_count: int = 1) -> Set[str]:
+        """Read `phrase<TAB>count`, dropping anything seen fewer than min_count
+        times in the training corpus. The bundled file is already filtered to
+        count>=3, so the default is 1 (everything in it)."""
         out = set()
         with open(path, encoding="utf-8") as f:
             for line in f:

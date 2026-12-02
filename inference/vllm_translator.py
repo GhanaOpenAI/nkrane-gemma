@@ -73,7 +73,7 @@ class VllmTranslator:
         return self
 
     @staticmethod
-    def _load_vocab(path: str, min_count: int = 3):
+    def _load_vocab(path: str, min_count: int = 1):
         out = set()
         with open(path, encoding="utf-8") as f:
             for line in f:
