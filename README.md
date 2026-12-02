@@ -29,6 +29,17 @@ tr.translate("Onyankopɔn dɔ wiase arama ma ɔmaa ne Ba.", direction="tw2en")
 
 That's all — the task prefix and the noun vocabulary are handled for you.
 
+This is the same code that powers the live demo at
+[`ghanaopenai/gemma-twi-demo`](https://huggingface.co/spaces/ghanaopenai/gemma-twi-demo) —
+same model, same bundled vocabulary files, same noun-position rule, greedy
+decoding, and the same `192` token cap. Output matches the demo for the same
+input.
+
+Two things to match exactly if you are comparing against the demo:
+- `drop_tags=True` (the demo drops brackets by default)
+- `max_new_tokens=192` (the demo's default)
+
+
 Command line:
 
 ```bash
