@@ -1,3 +1,2 @@
 torch
 transformers
-spacy==3.8.18

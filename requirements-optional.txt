@@ -1,0 +1,2 @@
+# Only needed if you set use_marker=False and fall back to spaCy noun chunks.
+spacy==3.8.18
