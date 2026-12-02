@@ -33,6 +33,7 @@ class NkraneTranslator:
     noun_vocab_paths: Optional[Dict[str, str]] = None
     max_new_tokens: int = 128
     drop_tags: bool = True
+    auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
     _nlp: object = field(default=None, repr=False, init=False)
     _model: object = field(default=None, repr=False, init=False)
     _tok: object = field(default=None, repr=False, init=False)
@@ -80,8 +81,12 @@ class NkraneTranslator:
             self._nlp = spacy.load("en_core_web_sm", disable=["ner", "lemmatizer"])
         return self._nlp
 
-    def noun_phrases(self, text: str, lang: str = "en", max_words: int = 5) -> List[str]:
-        """Noun phrases with determiners stripped."""
+    def noun_phrases(self, text: str, max_words: int = 5) -> List[str]:
+        """English noun phrases with determiners stripped.
+
+        Uses a spaCy English parser. There is no reliable Twi parser available,
+        so noun-phrase detection is only trustworthy on English input.
+        """
         nlp = self._get_nlp()
         doc = nlp(text)
         out = []
@@ -98,9 +103,9 @@ class NkraneTranslator:
                 out.append(phrase)
         return out
 
-    def auto_bracket(self, text: str, lang: str = "en") -> Tuple[str, List[str]]:
-        """Bracket source noun phrases that are NOT in the training vocabulary."""
-        seen_vocab = self._vocab.get(lang, set())
+    def auto_bracket(self, text: str) -> Tuple[str, List[str]]:
+        """Brackets English noun phrases that are NOT in the training vocabulary."""
+        seen_vocab = self._vocab.get("en", set())
         bracketed: List[str] = []
 
         def repl(m: re.Match) -> str:
@@ -113,7 +118,7 @@ class NkraneTranslator:
         # protect existing brackets first
         text = TAG_RE.sub(repl, text)
 
-        for phrase in self.noun_phrases(text, lang=lang):
+        for phrase in self.noun_phrases(text):
             core = phrase.strip("<>").strip()
             if not core or core.lower() in seen_vocab:
                 continue
@@ -156,11 +161,14 @@ class NkraneTranslator:
         if self._model is None:
             raise RuntimeError("call .load() first")
         drop = self.drop_tags if drop_tags is None else drop_tags
-        lang = "en" if direction == "en2tw" else "tw"
 
+        # Auto-bracketing needs real noun-phrase chunking, which we only have
+        # for English. It is therefore enabled for en2tw only; for tw2en it is
+        # skipped unless the caller explicitly supplies a vocabulary + direction.
+        can_auto = auto_bracket and bool(self._vocab) and direction in self.auto_bracket_directions
         auto: List[str] = []
-        if auto_bracket and self._vocab:
-            text, auto = self.auto_bracket(text, lang=lang)
+        if can_auto:
+            text, auto = self.auto_bracket(text)
 
         prompt = self._prompt(text, direction)
         enc = self._tok(prompt, return_tensors="pt", add_special_tokens=False).to(self.device)
@@ -204,7 +212,6 @@ if __name__ == "__main__":
     ap.add_argument("--model", default="ghanaopenai/nkrane-gemma-twi-en")
     ap.add_argument("--direction", default="en2tw", choices=DIRECTIONS)
     ap.add_argument("--noun-vocab", default=None, help="tsv: phrase<TAB>count  (per language, repeatable)")
-    ap.add_argument("--noun-vocab-lang", default=None)
     ap.add_argument("--keep-tags", action="store_true", help="keep <brackets> in the output")
     ap.add_argument("--no-auto-bracket", action="store_true")
     ap.add_argument("--text", required=True)
@@ -212,7 +219,7 @@ if __name__ == "__main__":
 
     vocab_paths = None
     if a.noun_vocab:
-        vocab_paths = {a.noun_vocab_lang or ("en" if a.direction == "en2tw" else "tw"): a.noun_vocab}
+        vocab_paths = {"en": a.noun_vocab}
 
     tr = NkraneTranslator(
         model_repo=a.model, noun_vocab_paths=vocab_paths,
