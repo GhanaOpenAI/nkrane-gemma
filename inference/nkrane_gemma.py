@@ -43,6 +43,7 @@ class NkraneTranslator:
     drop_tags: bool = True
     auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
     _nlp: object = field(default=None, repr=False, init=False)
+    _marker: object = field(default=None, repr=False, init=False)
     _model: object = field(default=None, repr=False, init=False)
     _tok: object = field(default=None, repr=False, init=False)
     _vocab: Dict[str, Set[str]] = field(default_factory=dict, repr=False, init=False)
