@@ -54,9 +54,12 @@ class NkraneTranslator:
         if self._tok.pad_token_id is None:
             self._tok.pad_token = self._tok.eos_token
         dtype = torch.bfloat16 if self.dtype == "bfloat16" else torch.float32
+        # .to(device) instead of device_map: no accelerate dependency, and faster
+        # startup on a single GPU.
         self._model = AutoModelForCausalLM.from_pretrained(
-            self.model_repo, dtype=dtype, device_map=self.device,
+            self.model_repo, dtype=dtype,
             attn_implementation=self.attn_implementation)
+        self._model.to(self.device)
         self._model.eval()
         paths = self.noun_vocab_paths or {"en": BUNDLED_VOCAB}
         self._vocab = {}
