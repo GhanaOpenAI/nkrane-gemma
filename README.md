@@ -115,7 +115,6 @@ The endpoints, auto-bracketing and bracket policy are identical.
 
 ```bash
 pip install -r requirements-vllm.txt
-python -m spacy download en_core_web_sm
 
 python deploy/vllm_server.py --model ghanaopenai/nkrane-gemma-twi-en --port 8000
 ```
