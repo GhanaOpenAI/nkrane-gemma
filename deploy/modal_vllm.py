@@ -22,9 +22,8 @@ MODEL_REPO = "ghanaopenai/nkrane-gemma-twi-en"
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install("vllm==0.31.0", "fastapi", "uvicorn", "pydantic",
-                 "transformers", "spacy==3.8.18", "torch")
+                 "transformers", "torch")
     .run_commands(
-        "python -m spacy download en_core_web_sm",
         # bake model weights into the image so cold starts skip the HF download
         "python -c \"from huggingface_hub import snapshot_download; "
         f"snapshot_download('{MODEL_REPO}')\"",

@@ -1,6 +1,6 @@
 """Noun-phrase detection using the nkrane-mt marker model.
 
-Replaces the spaCy noun-chunk heuristic. The marker
+Noun-phrase detection via the marker model.
 (`ghanaopenai/nkrane-mt-marker-en`, DistilBERT token classifier, F1 0.81,
 <5 ms) tags concrete noun phrases and named entities as B-PRESERVE / I-PRESERVE,
 which lets us bracket exactly the spans that matter instead of whatever an
