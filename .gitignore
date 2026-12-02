@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.safetensors
+*.bin
+optimizer.pt
+*.log
+.env
