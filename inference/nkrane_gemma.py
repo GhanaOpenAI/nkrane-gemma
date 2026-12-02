@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 # Noun-phrase vocabulary bundled with the package. Users never need to point at
 # a file; it is resolved relative to this module.
 BUNDLED_VOCAB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab", "nouns_en.txt")
+BUNDLED_PROTECT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab", "protect_nouns.tsv")
 
 DIRECTIONS = ("en2tw", "tw2en")
 
@@ -39,7 +40,10 @@ class NkraneTranslator:
     max_new_tokens: int = 128
     drop_tags: bool = True
     auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
+    protect_vocab_path: Optional[str] = BUNDLED_PROTECT   # bundled protect list
+    use_protect_list: bool = True
     _detector: object = field(default=None, repr=False, init=False)
+    _protect: object = field(default=None, repr=False, init=False)
     _model: object = field(default=None, repr=False, init=False)
     _tok: object = field(default=None, repr=False, init=False)
     _vocab: Dict[str, Set[str]] = field(default_factory=dict, repr=False, init=False)
@@ -84,6 +88,15 @@ class NkraneTranslator:
         return self._get_detector().mark(text)
 
 
+    def _get_protect(self):
+        if self._protect is None:
+            from inference.np_protect import ProtectListMarker
+            path = self.protect_vocab_path or BUNDLED_PROTECT
+            self._protect = ProtectListMarker(path).load() if os.path.exists(path) else None
+            if self._protect is None:
+                print("[nkrane] protect list not found at %s; running without it" % path)
+        return self._protect
+
     @staticmethod
     def _load_vocab(path: str, min_count: int = 1) -> Set[str]:
         """Read `phrase<TAB>count`, dropping anything seen fewer than min_count
@@ -109,25 +122,43 @@ class NkraneTranslator:
 
 
     def auto_bracket(self, text: str) -> Tuple[str, List[str]]:
-        """Mark noun phrases in `text`, then keep brackets only on those that
-        are NOT in the training-data vocabulary.
+        """Bracket the terms the model has never seen as noun phrases.
 
-        Phrases the model saw during training are left alone and translated
-        normally; unseen ones stay bracketed so the model copies them through
-        instead of mistranslating them.
+        Two sources of brackets, both driven by our training-data noun list
+        (`inference/vocab/nouns_en.txt`):
+
+          1. Noun phrases found in the input by the detector. If a phrase IS in
+             our list the model has translated it before, so the brackets are
+             removed and it is translated normally. If it is NOT in our list it
+             stays bracketed and gets copied through.
+          2. The protect list (nouns from external corpora that are absent from
+             our list). These are bracketed only when they appear in a *noun
+             position* in the sentence, so verbal uses are left alone.
         """
         seen = self._vocab.get("en", set())
-        marked, phrases = self.detect_noun_phrases(text)
-        if not phrases:
-            return text, []
+        detector = self._get_detector()
+        tidy, doc = detector.parse(text)
 
+        # (1) detector phrases -> drop brackets for anything in our noun list
+        result, phrases = detector.mark_doc(tidy, doc)
         bracketed: List[str] = []
-        result = marked
         for phrase in phrases:
             if phrase.lower() not in seen:
                 bracketed.append(phrase)
             else:
                 result = result.replace("<%s>" % phrase, phrase)
+
+        # (2) protect-list terms used as nouns
+        if self.use_protect_list:
+            protect = self._get_protect()
+            if protect:
+                result2, prot_phrases = protect.mark(result, doc)
+                if prot_phrases:
+                    result = result2
+                    for ph in prot_phrases:
+                        if ph.lower() not in seen:
+                            bracketed.append(ph)
+
         return result, sorted(set(bracketed))
 
     # ---------- generation ----------

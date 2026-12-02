@@ -107,12 +107,21 @@ class SpacyNounPhraseDetector:
             out.append(p)
         return out
 
-    def mark(self, text: str) -> Tuple[str, List[str]]:
-        """Bracket accepted phrases, matching against the original text."""
+    def parse(self, text: str):
+        """Return (tidied_text, spacy doc) so other detectors can reuse the parse."""
         tidy = self._tidy(text)
+        return tidy, self._nlp(tidy)
+
+    def mark(self, text: str) -> Tuple[str, List[str]]:
+        tidy = self._tidy(text)
+        doc = self._nlp(tidy)
+        return self.mark_doc(tidy, doc)
+
+    def mark_doc(self, tidy: str, doc) -> Tuple[str, List[str]]:
+        """Bracket accepted phrases, matching against the tidied text."""
         found = self.phrases(tidy)
         if not found:
-            return text, []
+            return tidy, []
         result, applied = tidy, []
         for p in found:
             if f"<{p}>" in result:
