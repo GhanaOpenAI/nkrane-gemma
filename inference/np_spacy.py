@@ -39,6 +39,12 @@ class SpacyNounPhraseDetector:
     def load(self):
         import spacy
         self._nlp = spacy.load(self.model_name, disable=["ner", "lemmatizer"])
+        # one throwaway parse: spaCy's first nlp() call is ~1s of lazy
+        # initialisation, which we pay here instead of on the first request
+        try:
+            self._nlp("Warming up the noun phrase detector.")
+        except Exception:
+            pass
         return self
 
     # ---------- helpers ----------
