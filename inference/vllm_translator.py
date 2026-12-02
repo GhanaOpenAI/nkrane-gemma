@@ -73,12 +73,16 @@ class VllmTranslator:
         return self
 
     @staticmethod
-    def _load_vocab(path: str):
+    def _load_vocab(path: str, min_count: int = 3):
         out = set()
         with open(path, encoding="utf-8") as f:
             for line in f:
-                term = line.split("\t")[0].strip().lower()
-                if term:
+                parts = line.rstrip("\n").split("\t")
+                term = parts[0].strip().lower()
+                if not term:
+                    continue
+                count = int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else min_count
+                if count >= min_count:
                     out.add(term)
         return out
 

@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 # Noun-phrase vocabulary bundled with the package. Users never need to point at
 # a file; it is resolved relative to this module.
 BUNDLED_VOCAB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab", "nouns_en.txt")
+DEFAULT_MARKER_REPO = "ghanaopenai/nkrane-mt-marker-en"
 
 DIRECTIONS = ("en2tw", "tw2en")
 
@@ -36,6 +37,8 @@ class NkraneTranslator:
     dtype: str = "bfloat16"
     attn_implementation: str = "sdpa"
     noun_vocab_paths: Optional[Dict[str, str]] = None   # None -> bundled vocabulary
+    marker_repo: str = DEFAULT_MARKER_REPO
+    use_marker: bool = True
     max_new_tokens: int = 128
     drop_tags: bool = True
     auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
@@ -73,13 +76,50 @@ class NkraneTranslator:
         self.bundled_vocab_path = paths.get("en")
         return self
 
+    def _get_marker(self):
+        if self._marker is None:
+            from inference.np_marker import NounPhraseMarker
+            dev = self.device if (self.device or "").startswith("cuda") else "cpu"
+            self._marker = NounPhraseMarker(model_repo=self.marker_repo, device=dev).load()
+        return self._marker
+
+    def detect_noun_phrases(self, text: str) -> Tuple[str, List[str]]:
+        """Bracket the noun phrases the marker model flags in `text`."""
+        if not self.use_marker:
+            return self._spacy_fallback(text)
+        return self._get_marker().mark(text)
+
+    def _spacy_fallback(self, text: str) -> Tuple[str, List[str]]:
+        nlp = self._get_nlp()
+        out = []
+        for nc in nlp(text).noun_chunks:
+            toks = list(nc)
+            i = 0
+            while i < len(toks) and (toks[i].pos_ == "DET"
+                                     or toks[i].text.lower() in {"of", "the", "a", "an", "and", "or"}):
+                i += 1
+            if i >= len(toks):
+                continue
+            phrase = " ".join(t.text for t in toks[i:]).strip()
+            if phrase:
+                out.append(phrase)
+        if not out:
+            return text, []
+        return " ".join("<%s>" % p for p in out), out
+
     @staticmethod
-    def _load_vocab(path: str) -> Set[str]:
+    def _load_vocab(path: str, min_count: int = 3) -> Set[str]:
+        """Read `phrase<TAB>count` and drop anything seen fewer than min_count
+        times in the training corpus."""
         out = set()
         with open(path, encoding="utf-8") as f:
             for line in f:
-                term = line.split("\t")[0].strip().lower()
-                if term:
+                parts = line.rstrip("\n").split("\t")
+                term = parts[0].strip().lower()
+                if not term:
+                    continue
+                count = int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else min_count
+                if count >= min_count:
                     out.add(term)
         return out
 
@@ -117,31 +157,26 @@ class NkraneTranslator:
         return out
 
     def auto_bracket(self, text: str) -> Tuple[str, List[str]]:
-        """Brackets English noun phrases that are NOT in the training vocabulary."""
-        seen_vocab = self._vocab.get("en", set())
+        """Mark noun phrases in `text`, then keep brackets only on those that
+        are NOT in the training-data vocabulary.
+
+        Phrases the model saw during training are left alone and translated
+        normally; unseen ones stay bracketed so the model copies them through
+        instead of mistranslating them.
+        """
+        seen = self._vocab.get("en", set())
+        marked, phrases = self.detect_noun_phrases(text)
+        if not phrases:
+            return text, []
+
         bracketed: List[str] = []
-
-        def repl(m: re.Match) -> str:
-            term = m.group(1)
-            if term.lower() in seen_vocab:
-                return m.group(0)          # already bracketed and known -> leave
-            bracketed.append(term)
-            return m.group(0)
-
-        # protect existing brackets first
-        text = TAG_RE.sub(repl, text)
-
-        for phrase in self.noun_phrases(text):
-            core = phrase.strip("<>").strip()
-            if not core or core.lower() in seen_vocab:
-                continue
-            if f"<{core}>" in text:
-                continue
-            pattern = re.compile(r"(?<![\w<>])" + re.escape(core) + r"(?![\w<>])")
-            if pattern.search(text):
-                text = pattern.sub(f"<{core}>", text, count=1)
-                bracketed.append(core)
-        return text, sorted(set(bracketed))
+        result = marked
+        for phrase in phrases:
+            if phrase.lower() not in seen:
+                bracketed.append(phrase)
+            else:
+                result = result.replace("<%s>" % phrase, phrase)
+        return result, sorted(set(bracketed))
 
     # ---------- generation ----------
     def _prompt(self, text: str, direction: str) -> str:
