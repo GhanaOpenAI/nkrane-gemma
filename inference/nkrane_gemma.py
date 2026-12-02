@@ -37,7 +37,7 @@ class NkraneTranslator:
     dtype: str = "bfloat16"
     attn_implementation: str = "sdpa"
     noun_vocab_paths: Optional[Dict[str, str]] = None   # None -> bundled vocabulary
-    max_new_tokens: int = 128
+    max_new_tokens: int = 192
     drop_tags: bool = True
     auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
     protect_vocab_path: Optional[str] = BUNDLED_PROTECT   # bundled protect list
