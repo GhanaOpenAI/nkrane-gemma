@@ -14,7 +14,6 @@ auto-bracketing, and the same bracket policy — only the inference engine diffe
 
 ```bash
 pip install -r requirements-vllm.txt
-python -m spacy download en_core_web_sm
 
 python deploy/vllm_server.py \
   --model ghanaopenai/nkrane-gemma-twi-en \
