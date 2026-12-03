@@ -17,7 +17,7 @@ neither spans the full "new credit facility".
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import List, Tuple
 
 # dependencies meaning "this token is a noun/term in a noun phrase"
 NOUN_DEPS = {
@@ -44,6 +44,11 @@ def is_noun_position(tok) -> bool:
         return True
     if tok.pos_ in _NON_NOUN_POS:
         return False
+    # Attributive gerunds ("Beekeeping [and bee colonies]") are nouns, even
+    # though the tagger calls them VERB/VBG/amod. Past participles ("loved",
+    # "elected") are deliberately excluded.
+    if tok.pos_ == "VERB" and tok.tag_ == "VBG" and tok.dep_ == "amod":
+        return True
     if tok.dep_ in VERB_DEPS:
         return False
     if tok.dep_ in GERUND_ARG_DEPS and tok.pos_ in ("VERB", "ADJ", "X", "NUM"):
@@ -93,20 +98,16 @@ class ProtectListMarker:
     def __init__(self, protect_path: str, max_words: int = 4):
         self.max_words = max_words
         self.terms: set = set()
-        self.counts: Dict[str, int] = {}
         self._load(protect_path)
 
     def _load(self, path: str):
         try:
             with open(path, encoding="utf-8") as f:
                 for line in f:
-                    parts = line.rstrip("\n").split("\t")
-                    t = parts[0].strip().lower()
+                    t = line.split("\t", 1)[0].strip().lower()
                     if not t or not (1 <= len(t.split()) <= self.max_words):
                         continue
                     self.terms.add(t)
-                    if len(parts) > 1 and parts[1].strip().isdigit():
-                        self.counts[t] = int(parts[1])
         except FileNotFoundError:
             return
 
@@ -121,7 +122,8 @@ class ProtectListMarker:
         """Candidate strings for the span starting at i, longest first."""
         max_len = min(self.max_words, n - i)
         for length in range(max_len, 0, -1):
-            parts = [x for x in norm[i:i + length] if x not in ("-", "–", "—")]
+            parts = [x for x in norm[i:i + length]
+                     if x and x not in ("-", "–", "—")]
             if not parts:
                 continue
             yield " ".join(parts)
@@ -130,14 +132,18 @@ class ProtectListMarker:
 
     def _token_span_for(self, toks, cand: str, i: int):
         """Map a candidate string back to a token span starting at i."""
-        words = cand.split("-", 1)[0].split() if "-" in cand and " " not in cand else cand.split()
-        target = len(words)
-        span, j = [], i
-        while j < len(toks) and len(span) < target:
+        # A single text token can itself contain a hyphen ("co-founder").
+        if _norm(toks[i].text) == cand:
+            return i, i + 1
+        # Otherwise count the word parts, treating space and hyphen as
+        # separators, and consume that many non-punctuation tokens.
+        target = len([p for p in re.split(r"[\s\-–—]+", cand) if p])
+        span, j = 0, i
+        while j < len(toks) and span < target:
             if _norm(toks[j].text) not in ("", "-", "–", "—"):
-                span.append(toks[j])
+                span += 1
             j += 1
-        if len(span) != target:
+        if span != target:
             return None
         return i, j
 
@@ -152,6 +158,27 @@ class ProtectListMarker:
         for a, b in chunks:
             if a <= i and j <= b and (b - a) > best_len:
                 best_i, best_j, best_len = a, b, b - a
+
+        # Keep the widened span inside the conjunct that contains the match.
+        # spaCy noun chunks span coordination ("credit facility and credit
+        # facility"); widening across it would bracket the whole phrase.
+        coord = ("CCONJ", "SCONJ")
+        conj_words = {"and", "or", "but", "nor", "yet", "so"}
+        stop_punct = {",", ";", ":"}
+        left = best_i
+        for k in range(i - 1, best_i - 1, -1):
+            t = doc[k]
+            if t.pos_ in coord or t.lower_ in conj_words or t.text in stop_punct:
+                left = k + 1
+                break
+        right = best_j
+        for k in range(j, best_j):
+            t = doc[k]
+            if t.pos_ in coord or t.lower_ in conj_words or t.text in stop_punct:
+                right = k
+                break
+        best_i, best_j = left, right
+
         # strip a leading determiner or possessive the widened span now includes
         while best_i < best_j and (
             doc[best_i].pos_ == "DET" or doc[best_i].dep_ in ("poss", "det")
@@ -252,10 +279,11 @@ class ProtectListMarker:
             ce = doc[end - 1].idx + len(doc[end - 1].text)
             if cs < prev:
                 continue
+            span = text[cs:ce]
             out.append(text[prev:cs])
-            out.append("<%s>" % phrase)
+            out.append("<%s>" % span)
             prev = ce
-            applied.append(phrase)
+            applied.append(span)
         out.append(text[prev:])
         return "".join(out), applied
 
