@@ -1,7 +1,7 @@
 """Modal deployment of the lighter HF (transformers) backend for nkrane-gemma.
 
 Low-traffic companion to the vLLM app in `deploy/modal_vllm.py`. Same model and
-same auto-bracketing pipeline (marker model + bundled 500k protect list + spaCy
+same auto-bracketing pipeline (marker model + bundled 1.39M strict protect list + spaCy
 noun-position rule), but a plain HF `generate()` loop: ~10s cold start and less
 VRAM, at the cost of throughput under concurrency. Use the vLLM app for
 production/batch traffic.
