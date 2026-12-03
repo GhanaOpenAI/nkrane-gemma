@@ -50,6 +50,25 @@ class NounPhraseMarker:
     def _tidy(text: str) -> str:
         return re.sub(r"[ \t]+", " ", DASHES.sub(" ", text))
 
+    _WORD_JOIN = "-"
+
+    @classmethod
+    def _snap_to_words(cls, text: str, spans: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        """Expand subword spans to full word boundaries.
+
+        The token classifier can flag only part of a word (e.g. ``Bee`` in
+        ``Beekeeping``), which would otherwise emit ``<Bee>keeping`` and hide
+        the term from the protect list.
+        """
+        out = []
+        for s, e in spans:
+            while s > 0 and (text[s - 1].isalnum() or text[s - 1] in cls._WORD_JOIN):
+                s -= 1
+            while e < len(text) and (text[e].isalnum() or text[e] in cls._WORD_JOIN):
+                e += 1
+            out.append((s, e))
+        return out
+
     def spans(self, text: str) -> List[Tuple[int, int]]:
         """Char spans the marker flagged as PRESERVE."""
         if self._model is None:
@@ -94,7 +113,7 @@ class NounPhraseMarker:
         tidied string so char offsets line up.
         """
         tidy = self._tidy(text)
-        found = self.spans(tidy)
+        found = self._snap_to_words(tidy, self.spans(tidy))
         if not found:
             return tidy, []
         found.sort()
