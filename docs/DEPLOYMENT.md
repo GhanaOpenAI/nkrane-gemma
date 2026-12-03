@@ -131,14 +131,22 @@ Both backends in one process: load the HF model first, then pass
 `gpu_memory_utilization=0.45` to `VllmTranslator`. In production with a
 dedicated GPU the default `0.85` is correct.
 
-## Caveats
+## Known limitation: partial-span bracketing
 
-- **Expanded vocabulary.** This checkpoint ships a tokenizer with 262,746 tokens
-  versus Gemma-3's 262,144, with resized embeddings. vLLM sizes its embedding
-  table from the model config so this works, but it is the one thing to
-  smoke-test when swapping in a new checkpoint.
-- **Greedy decoding.** These endpoints set `temperature=0` and stop on
-  `<end_of_turn>`, matching how the model was evaluated. Output is close to the
-  HF backend but not bit-identical; different engines differ in numerics.
-- `requirements-vllm.txt` is heavier than `requirements.txt`; install it only
-  where you actually run inference.
+The marker sometimes tags a sub-span of the phrase you would want. Observed:
+
+```
+The World Bank approved a new credit facility for the national budget.
+
+marker   -> World Bank            (in training list, so translated normally)
+protect  -> new credit            (2-word entry in the protect list)
+```
+
+The protect list also contains `credit facility`, but matching is
+greedy left-to-right: `new credit` matches first and occupies those tokens, so
+`credit facility` is never tried. The ideal bracket is `<new credit facility>`.
+
+The spaCy detector found the full three-word span here, so this is a genuine
+trade-off: the marker is faster and purpose-trained but weaker on longer
+multi-word compounds. Fixing it needs either longest-total-match selection in
+`ProtectListMarker` or an NP detector that emits full spans.
