@@ -115,5 +115,7 @@ class MarkerBracketingMixin:
                     for ph in prot_phrases:
                         if ph.lower() not in seen:
                             bracketed.append(ph)
+                        else:
+                            result = result.replace("<%s>" % ph, ph)
 
         return result, sorted(set(bracketed))

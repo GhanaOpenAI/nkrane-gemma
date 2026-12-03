@@ -152,8 +152,10 @@ class ProtectListMarker:
         for a, b in chunks:
             if a <= i and j <= b and (b - a) > best_len:
                 best_i, best_j, best_len = a, b, b - a
-        # strip a leading determiner the widened span may now include
-        while best_i < best_j and doc[best_i].pos_ == "DET":
+        # strip a leading determiner or possessive the widened span now includes
+        while best_i < best_j and (
+            doc[best_i].pos_ == "DET" or doc[best_i].dep_ in ("poss", "det")
+        ):
             best_i += 1
         # and a trailing preposition
         while best_j > best_i and doc[best_j - 1].pos_ in ("ADP", "PUNCT"):
