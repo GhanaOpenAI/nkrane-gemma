@@ -20,8 +20,8 @@ app = modal.App("gemma-twi-demo")
 
 MODEL_REPO = "ghanaopenai/nkrane-gemma-twi-en"
 MARKER_REPO = "ghanaopenai/nkrane-mt-marker-en"
-IMAGE_BUILD_TAG = "19"
-VOCAB_REV = "016eef63ecfb67a1904e75900545419e242c3e2d"  # commit that holds the vocab files
+IMAGE_BUILD_TAG = "20"
+VOCAB_REV = "f21bb02ce4f9a0c3e647b2f9a07720f4548c232f"  # commit that holds the vocab files
 _GITHUB_RAW = "https://raw.githubusercontent.com/GhanaOpenAI/nkrane-gemma/" + VOCAB_REV + "/inference/vocab/"
 
 image = (
