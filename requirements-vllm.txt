@@ -1,3 +1,7 @@
-vllm==0.31.0
-torch
-transformers
+# Verified combination for ghanaopenai/nkrane-gemma-twi-en on an H200 with
+# driver 12080 / CUDA 12.8.
+#   vllm 0.11        pairs with torch 2.8 and has the tokenizer attribute
+#   transformers 4.57 is the last line with all_special_tokens_extended
+vllm==0.11.0
+torch==2.8.0
+transformers==4.57.1

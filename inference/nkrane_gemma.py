@@ -19,8 +19,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 # Noun-phrase vocabulary bundled with the package. Users never need to point at
 # a file; it is resolved relative to this module.
-BUNDLED_VOCAB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab", "nouns_en.txt")
-BUNDLED_PROTECT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab", "protect_nouns.tsv")
+from inference.bracketing import BUNDLED_PROTECT, BUNDLED_VOCAB, BracketingMixin
 
 DIRECTIONS = ("en2tw", "tw2en")
 
@@ -28,7 +27,7 @@ TAG_RE = re.compile(r"<([^<>]+)>")
 
 
 @dataclass
-class NkraneTranslator:
+class NkraneTranslator(BracketingMixin):
     """Loads a nkrane-gemma checkpoint and translates with bracket control."""
 
     model_repo: str
@@ -65,109 +64,12 @@ class NkraneTranslator:
             attn_implementation=self.attn_implementation)
         self._model.to(self.device)
         self._model.eval()
-        paths = self.noun_vocab_paths or {"en": BUNDLED_VOCAB}
-        self._vocab = {}
-        for lang, path in paths.items():
-            vocab = self._load_vocab(path)
-            if not vocab and lang == "en" and path == BUNDLED_VOCAB:
-                raise FileNotFoundError(
-                    f"bundled noun vocabulary missing at {BUNDLED_VOCAB}; "
-                    "reinstall the package or pass noun_vocab_paths explicitly")
-            self._vocab[lang] = vocab
-        self.bundled_vocab_path = paths.get("en")
-        # pre-warm the detector and protect list so the first request does not
-        # absorb the ~1s spaCy/model load
-        try:
-            self._get_detector()
-            if self.use_protect_list:
-                self._get_protect()
-        except Exception as e:
-            print(f"[nkrane] prewarm warning: {e}")
+        self._vocab = self._load_vocab_paths()
+        self.bundled_vocab_path = BUNDLED_VOCAB
+        self.prewarm()
         return self
 
-    def _get_detector(self):
-        if self._detector is None:
-            from inference.np_spacy import SpacyNounPhraseDetector
-            self._detector = SpacyNounPhraseDetector().load()
-        return self._detector
 
-    def detect_noun_phrases(self, text: str) -> Tuple[str, List[str]]:
-        """Bracket the real noun phrases in `text` (filtered spaCy chunks)."""
-        return self._get_detector().mark(text)
-
-
-    def _get_protect(self):
-        if self._protect is None:
-            from inference.np_protect import ProtectListMarker
-            path = self.protect_vocab_path or BUNDLED_PROTECT
-            self._protect = ProtectListMarker(path).load() if os.path.exists(path) else None
-            if self._protect is None:
-                print("[nkrane] protect list not found at %s; running without it" % path)
-        return self._protect
-
-    @staticmethod
-    def _load_vocab(path: str, min_count: int = 1) -> Set[str]:
-        """Read `phrase<TAB>count`, dropping anything seen fewer than min_count
-        times in the training corpus. The bundled file is already filtered to
-        count>=3, so the default is 1 (everything in it)."""
-        out = set()
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                parts = line.rstrip("\n").split("\t")
-                term = parts[0].strip().lower()
-                if not term:
-                    continue
-                count = int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else min_count
-                if count >= min_count:
-                    out.add(term)
-        return out
-
-    @property
-    def vocab(self) -> Dict[str, Set[str]]:
-        return self._vocab
-
-    # ---------- noun chunking / auto bracketing ----------
-
-
-    def auto_bracket(self, text: str) -> Tuple[str, List[str]]:
-        """Bracket the terms the model has never seen as noun phrases.
-
-        Two sources of brackets, both driven by our training-data noun list
-        (`inference/vocab/nouns_en.txt`):
-
-          1. Noun phrases found in the input by the detector. If a phrase IS in
-             our list the model has translated it before, so the brackets are
-             removed and it is translated normally. If it is NOT in our list it
-             stays bracketed and gets copied through.
-          2. The protect list (nouns from external corpora that are absent from
-             our list). These are bracketed only when they appear in a *noun
-             position* in the sentence, so verbal uses are left alone.
-        """
-        seen = self._vocab.get("en", set())
-        detector = self._get_detector()
-        tidy, doc = detector.parse(text)
-
-        # (1) detector phrases -> drop brackets for anything in our noun list
-        result, phrases = detector.mark_doc(tidy, doc)
-        bracketed: List[str] = []
-        for phrase in phrases:
-            if phrase.lower() not in seen:
-                bracketed.append(phrase)
-            else:
-                result = result.replace("<%s>" % phrase, phrase)
-
-        # (2) protect-list terms used as nouns
-        if self.use_protect_list:
-            protect = self._get_protect()
-            if protect:
-                result2, prot_phrases = protect.mark(result, doc)
-                if prot_phrases:
-                    result = result2
-                    for ph in prot_phrases:
-                        if ph.lower() not in seen:
-                            bracketed.append(ph)
-
-        return result, sorted(set(bracketed))
 
     # ---------- generation ----------
     def _prompt(self, text: str, direction: str) -> str:

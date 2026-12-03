@@ -93,6 +93,44 @@ throughput; the service is stateless between requests apart from the loaded bind
 | `enforce_eager` | `False` | Set `True` if you hit CUDA graph capture issues |
 | batching | automatic | vLLM batches concurrent requests itself; no batching code needed |
 
+## Verified configuration
+
+`vllm_translator.py` was tested against `ghanaopenai/nkrane-gemma-twi-en` on an
+H200 (driver 12080 / CUDA 12.8) and produces **identical bracketing** to the HF
+backend on all 5 test sentences, including `<Beekeeping>`, `bee colonies` and
+`<new credit facility>`.
+
+Working pins:
+
+```
+vllm==0.11.0
+torch==2.8.0
+transformers==4.57.1
+```
+
+### Why these exact pins
+
+The obvious installs fail, each for a different reason:
+
+| Attempt | Failure |
+|---|---|
+| latest vLLM (0.31) | requires `torch==2.13` / CUDA 13, which the 12.8 driver cannot run |
+| vLLM 0.11 + transformers 5.x | `GemmaTokenizer has no attribute all_special_tokens_extended` |
+| no `hf_overrides` | `rope_scaling should have a 'rope_type' key` |
+
+### The rope override
+
+This checkpoint ships `rope_theta` absent and `rope_scaling: null`, which vLLM's
+`ModelConfig` validation rejects. `vllm_translator.py` injects
+`HF_OVERRIDES = {"rope_theta": 1000000, "rope_scaling": None}` — restoring the
+base model's `rope_theta` is enough for `Gemma3ForCausalLM` to load.
+
+### Memory
+
+Both backends in one process: load the HF model first, then pass
+`gpu_memory_utilization=0.45` to `VllmTranslator`. In production with a
+dedicated GPU the default `0.85` is correct.
+
 ## Caveats
 
 - **Expanded vocabulary.** This checkpoint ships a tokenizer with 262,746 tokens
@@ -100,6 +138,7 @@ throughput; the service is stateless between requests apart from the loaded bind
   table from the model config so this works, but it is the one thing to
   smoke-test when swapping in a new checkpoint.
 - **Greedy decoding.** These endpoints set `temperature=0` and stop on
-  `<end_of_turn>`, matching how the model was evaluated.
+  `<end_of_turn>`, matching how the model was evaluated. Output is close to the
+  HF backend but not bit-identical; different engines differ in numerics.
 - `requirements-vllm.txt` is heavier than `requirements.txt`; install it only
   where you actually run inference.
