@@ -71,8 +71,12 @@ class MarkerBracketingMixin:
     def prewarm(self):
         try:
             self._get_marker()
+            if self.use_protect_list:
+                # the protect rule needs a dependency parse; load it now so
+                # the first request does not absorb the ~1s spaCy init
+                self._get_nlp()
         except Exception as e:
-            print("[nkrane] marker prewarm warning: %s" % e)
+            print("[nkrane] prewarm warning: %s" % e)
 
     # ---------- bracketing ----------
     def detect_noun_phrases(self, text: str) -> Tuple[str, List[str]]:

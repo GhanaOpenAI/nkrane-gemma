@@ -8,6 +8,11 @@ dependency relation to decide whether the token is functioning as a noun.
 Lookup is position-driven: for each token position we probe at most
 `max_words` n-grams against a set, so cost is O(sentence_length * max_words)
 set lookups rather than a scan over the whole term list.
+
+Span selection is longest-total-match, and each match is widened to the
+enclosing spaCy noun phrase. Without the widening a partial entry like
+"new credit" wins over the longer "credit facility" that starts later, and
+neither spans the full "new credit facility".
 """
 from __future__ import annotations
 
@@ -19,15 +24,15 @@ NOUN_DEPS = {
     "nsubj", "nsubjpass", "obj", "dobj", "iobj", "pobj", "attr", "nmod",
     "appos", "compound", "npmod", "conj", "flat", "fixed", "nummod", "obl", "expl",
 }
-# the subset that unambiguously marks a gerund/participle as noun-like; "conj" is
-# excluded because it is ambiguous between noun and verb coordination
+# dependencies meaning "this token IS the verb"
+VERB_DEPS = {"ROOT", "aux", "auxpass", "acomp", "xcomp", "ccomp", "advcl",
+             "csubj", "parataxis", "cop"}
+# the subset that unambiguously marks a gerund as noun-like; "conj" is excluded
+# because it is ambiguous between noun and verb coordination
 GERUND_ARG_DEPS = {
     "nsubj", "nsubjpass", "obj", "dobj", "iobj", "pobj", "attr", "nmod",
     "appos", "oprd", "npmod",
 }
-# dependencies meaning "this token IS the verb"
-VERB_DEPS = {"ROOT", "aux", "auxpass", "acomp", "xcomp", "ccomp", "advcl",
-             "csubj", "parataxis", "cop"}
 
 _NOUN_POS = {"NOUN", "PROPN"}
 _NON_NOUN_POS = {"PRON", "DET", "AUX", "ADP", "CCONJ", "SCONJ", "PART"}
@@ -41,17 +46,14 @@ def is_noun_position(tok) -> bool:
         return False
     if tok.dep_ in VERB_DEPS:
         return False
-    # A gerund/participle counts as a noun only in an unambiguous argument slot.
-    # "conj" is deliberately excluded: it can conjoin nouns or verbs, and
-    # "caring for and managing bee colonies" must not bracket "managing".
     if tok.dep_ in GERUND_ARG_DEPS and tok.pos_ in ("VERB", "ADJ", "X", "NUM"):
         return True
     return False
 
 
 def span_is_nounish(tokens) -> bool:
-    """A matched span is a term only if its head is a noun and no token in it
-    is functioning as a finite verb."""
+    """A span is a term only if its head is a noun and no token in it is
+    functioning as a finite verb."""
     if not tokens:
         return False
     head = tokens[-1]
@@ -114,51 +116,122 @@ class ProtectListMarker:
     def __len__(self):
         return len(self.terms)
 
-    # ---------- fast matching ----------
+    # ---------- candidates ----------
     def _ngrams(self, norm: List[str], i: int, n: int):
-        """Yield candidate strings for the span starting at i, longest first."""
+        """Candidate strings for the span starting at i, longest first."""
         max_len = min(self.max_words, n - i)
         for length in range(max_len, 0, -1):
             parts = [x for x in norm[i:i + length] if x not in ("-", "–", "—")]
             if not parts:
                 continue
-            yield " ".join(parts)                    # "new credit facility"
+            yield " ".join(parts)
             if len(parts) > 1:
-                yield "-".join(parts)                # "human-made"
+                yield "-".join(parts)
 
-    def find_in_doc(self, doc) -> List[Tuple[int, int, str]]:
+    def _token_span_for(self, toks, cand: str, i: int):
+        """Map a candidate string back to a token span starting at i."""
+        words = cand.split("-", 1)[0].split() if "-" in cand and " " not in cand else cand.split()
+        target = len(words)
+        span, j = [], i
+        while j < len(toks) and len(span) < target:
+            if _norm(toks[j].text) not in ("", "-", "–", "—"):
+                span.append(toks[j])
+            j += 1
+        if len(span) != target:
+            return None
+        return i, j
+
+    def _widen_to_noun_phrase(self, doc, i: int, j: int,
+                              chunks) -> Tuple[int, int]:
+        """Widen a token span to the enclosing spaCy noun phrase if there is
+        one. This is what turns a partial ``new credit`` match into the full
+        ``new credit facility`` when the list holds both ``new credit`` and
+        ``credit facility`` but not the three-word form."""
+        best_i, best_j = i, j
+        best_len = j - i
+        for a, b in chunks:
+            if a <= i and j <= b and (b - a) > best_len:
+                best_i, best_j, best_len = a, b, b - a
+        # strip a leading determiner the widened span may now include
+        while best_i < best_j and doc[best_i].pos_ == "DET":
+            best_i += 1
+        # and a trailing preposition
+        while best_j > best_i and doc[best_j - 1].pos_ in ("ADP", "PUNCT"):
+            best_j -= 1
+        if best_j <= best_i:
+            return i, j
+        return best_i, best_j
+
+    def _candidates(self, doc):
         toks = list(doc)
         n = len(toks)
         if n == 0 or not self.terms:
             return []
         norm = [_norm(t.text) for t in toks]
         terms = self.terms
-        hits = []
-        used = set()
-        # never bracket inside an existing <...> span: that would nest brackets
         already = _bracketed_token_indices(doc)
+        chunks = [(nc.start, nc.end) for nc in doc.noun_chunks]
+        cands = []
+        seen_spans = set()
         for i in range(n):
-            if i in used or i in already or not norm[i]:
+            if i in already or not norm[i]:
                 continue
             for cand in self._ngrams(norm, i, n):
                 if cand not in terms:
                     continue
-                length = len(cand.replace("-", " ").split())
-                # map candidate back to a token span
-                span_toks, j = [], i
-                while j < n and len(span_toks) < max(1, len(cand.split())):
-                    span_toks.append(toks[j])
-                    j += 1
-                if not span_is_nounish(span_toks):
+                span = self._token_span_for(toks, cand, i)
+                if span is None:
                     continue
-                text = " ".join(t.text for t in span_toks)
-                if any(k in used for k in range(i, j)):
+                i2, j2 = span
+                i2, j2 = self._widen_to_noun_phrase(doc, i2, j2, chunks)
+                if (i2, j2) in seen_spans:
                     continue
-                hits.append((i, j, text))
-                for k in range(i, j):
-                    used.add(k)
-                break
-        return hits
+                if not span_is_nounish(toks[i2:j2]):
+                    continue
+                seen_spans.add((i2, j2))
+                cands.append((i2, j2, " ".join(t.text for t in toks[i2:j2])))
+        return cands
+
+    @staticmethod
+    def _longest_total(cands):
+        """Weighted interval scheduling: maximum total tokens covered by
+        non-overlapping spans. Ties resolve to the earlier span."""
+        if not cands:
+            return []
+        ordered = sorted(cands, key=lambda c: (c[1], c[0]))
+        n = len(ordered)
+        best = [0] * (n + 1)
+        choice = [None] * (n + 1)
+        ends = [c[1] for c in ordered]
+        starts = [c[0] for c in ordered]
+        for k in range(1, n + 1):
+            skip = best[k - 1]
+            # last span that ends at or before this one starts
+            lo, hi = 0, k - 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if ends[mid] <= starts[k - 1]:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            take = best[lo] + (ends[k - 1] - starts[k - 1])
+            if take >= skip:
+                best[k] = take
+                choice[k] = lo
+            else:
+                best[k] = skip
+        picked = []
+        k = n
+        while k > 0:
+            if choice[k] is not None and best[k] != best[k - 1]:
+                picked.append(ordered[k - 1])
+                k = choice[k]
+            else:
+                k -= 1
+        return sorted(picked)
+
+    def find_in_doc(self, doc) -> List[Tuple[int, int, str]]:
+        return self._longest_total(self._candidates(doc))
 
     def mark(self, text: str, doc) -> Tuple[str, List[str]]:
         """Insert brackets around protect-list terms used as nouns."""
