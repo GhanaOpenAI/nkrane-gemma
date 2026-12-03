@@ -186,6 +186,10 @@ class ProtectListMarker:
                     continue
                 i2, j2 = span
                 i2, j2 = self._widen_to_noun_phrase(doc, i2, j2, chunks)
+                # widening can grow a span into an existing <...> region; never
+                # bracket across it, or the output ends up with nested brackets
+                if any(k in already for k in range(i2, j2)):
+                    continue
                 if (i2, j2) in seen_spans:
                     continue
                 if not span_is_nounish(toks[i2:j2]):

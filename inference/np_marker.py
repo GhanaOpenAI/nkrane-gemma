@@ -62,6 +62,9 @@ class NounPhraseMarker:
             max_length=self.max_length,
         )
         offsets = enc.pop("offset_mapping")[0].tolist()
+        # BertTokenizer emits token_type_ids, but DistilBertForTokenClassification
+        # does not accept them; drop them before the forward pass.
+        enc.pop("token_type_ids", None)
         with self._torch.no_grad():
             logits = self._model(**{k: v.to(self.device) for k, v in enc.items()}).logits
         ids = logits.argmax(-1)[0].tolist()
