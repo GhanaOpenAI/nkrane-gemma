@@ -81,3 +81,11 @@ def test_attributive_gerund_is_bracketed_without_swallowing_and(marker, nlp):
     out, applied = marker.mark(text, nlp(text))
     assert out == "<Beekeeping> and <bee colonies> are important."
     assert "Beekeeping and bee colonies" not in applied
+
+
+def test_bracket_blanked_parse_recovers_gerund_subject(marker, nlp):
+    text = "Beekeeping and <bee colonies> are important."
+    parse_text = text.replace("<", " ").replace(">", " ")
+    out, applied = marker.mark(text, nlp(parse_text))
+    assert out == "<Beekeeping> and <bee colonies> are important."
+    assert [a.lower() for a in applied] == ["beekeeping"]

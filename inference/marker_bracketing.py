@@ -106,9 +106,13 @@ class MarkerBracketingMixin:
         if self.use_protect_list:
             protect = self._get_protect()
             if protect:
-                # re-parse the bracketed text so the protect matcher skips
-                # spans that are already bracketed
-                doc = self._get_nlp()(result)
+                # Parse a copy with the bracket characters blanked out: the
+                # tags perturb the dependency parse, which can hide a gerund
+                # subject ("Beekeeping and <bee colonies>") from the noun rule.
+                # Blanking preserves character offsets, and mark() still skips
+                # existing bracket spans by their character ranges.
+                parse_text = result.replace("<", " ").replace(">", " ")
+                doc = self._get_nlp()(parse_text)
                 result2, prot_phrases = protect.mark(result, doc)
                 if prot_phrases:
                     result = result2

@@ -92,6 +92,23 @@ def _bracketed_token_indices(doc) -> set:
     return inside
 
 
+def _bracket_char_intervals(text: str) -> List[Tuple[int, int]]:
+    """Character ranges of existing ``<...>`` spans in `text`."""
+    out: List[Tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch == "<":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+            if depth == 0:
+                out.append((start, i + 1))
+    return out
+
+
 class ProtectListMarker:
     """Brackets protect-list terms found in noun positions in the text."""
 
@@ -191,7 +208,7 @@ class ProtectListMarker:
             return i, j
         return best_i, best_j
 
-    def _candidates(self, doc):
+    def _candidates(self, doc, skip_intervals=()):
         toks = list(doc)
         n = len(toks)
         if n == 0 or not self.terms:
@@ -216,6 +233,10 @@ class ProtectListMarker:
                 # widening can grow a span into an existing <...> region; never
                 # bracket across it, or the output ends up with nested brackets
                 if any(k in already for k in range(i2, j2)):
+                    continue
+                cs = toks[i2].idx
+                ce = toks[j2 - 1].idx + len(toks[j2 - 1].text)
+                if any(cs < e and s < ce for s, e in skip_intervals):
                     continue
                 if (i2, j2) in seen_spans:
                     continue
@@ -263,14 +284,14 @@ class ProtectListMarker:
                 k -= 1
         return sorted(picked)
 
-    def find_in_doc(self, doc) -> List[Tuple[int, int, str]]:
-        return self._longest_total(self._candidates(doc))
+    def find_in_doc(self, doc, skip_intervals=()) -> List[Tuple[int, int, str]]:
+        return self._longest_total(self._candidates(doc, skip_intervals))
 
     def mark(self, text: str, doc) -> Tuple[str, List[str]]:
         """Insert brackets around protect-list terms used as nouns."""
         if not self.terms:
             return text, []
-        hits = self.find_in_doc(doc)
+        hits = self.find_in_doc(doc, _bracket_char_intervals(text))
         if not hits:
             return text, []
         out, prev, applied = [], 0, []
