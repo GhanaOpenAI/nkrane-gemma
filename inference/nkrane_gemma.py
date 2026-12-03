@@ -19,7 +19,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 # Noun-phrase vocabulary bundled with the package. Users never need to point at
 # a file; it is resolved relative to this module.
-from inference.bracketing import BUNDLED_PROTECT, BUNDLED_VOCAB, BracketingMixin
+from inference.marker_bracketing import (BUNDLED_PROTECT, BUNDLED_VOCAB,
+                                        DEFAULT_MARKER, MarkerBracketingMixin)
 
 DIRECTIONS = ("en2tw", "tw2en")
 
@@ -27,7 +28,7 @@ TAG_RE = re.compile(r"<([^<>]+)>")
 
 
 @dataclass
-class NkraneTranslator(BracketingMixin):
+class NkraneTranslator(MarkerBracketingMixin):
     """Loads a nkrane-gemma checkpoint and translates with bracket control."""
 
     model_repo: str
@@ -41,7 +42,10 @@ class NkraneTranslator(BracketingMixin):
     auto_bracket_directions: Tuple[str, ...] = ("en2tw",)
     protect_vocab_path: Optional[str] = BUNDLED_PROTECT   # bundled protect list
     use_protect_list: bool = True
-    _detector: object = field(default=None, repr=False, init=False)
+    marker_repo: str = DEFAULT_MARKER
+    marker_device: str = "cuda:0"
+    _marker: object = field(default=None, repr=False, init=False)
+    _nlp: object = field(default=None, repr=False, init=False)
     _protect: object = field(default=None, repr=False, init=False)
     _model: object = field(default=None, repr=False, init=False)
     _tok: object = field(default=None, repr=False, init=False)

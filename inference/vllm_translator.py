@@ -15,7 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from inference.bracketing import BUNDLED_PROTECT, BUNDLED_VOCAB, BracketingMixin
+from inference.marker_bracketing import (BUNDLED_PROTECT, BUNDLED_VOCAB,
+                                        DEFAULT_MARKER, MarkerBracketingMixin)
 
 DIRECTIONS = ("en2tw", "tw2en")
 
@@ -27,7 +28,7 @@ HF_OVERRIDES = {"rope_theta": 1000000, "rope_scaling": None}
 
 
 @dataclass
-class VllmTranslator(BracketingMixin):
+class VllmTranslator(MarkerBracketingMixin):
     """vLLM-backed translator with the same auto-bracketing behaviour."""
 
     model_repo: str
@@ -45,7 +46,10 @@ class VllmTranslator(BracketingMixin):
     _llm: object = field(default=None, repr=False, init=False)
     _tok: object = field(default=None, repr=False, init=False)
     _vocab: Dict[str, object] = field(default_factory=dict, repr=False, init=False)
-    _detector: object = field(default=None, repr=False, init=False)
+    marker_repo: str = DEFAULT_MARKER
+    marker_device: str = "cuda:0"
+    _marker: object = field(default=None, repr=False, init=False)
+    _nlp: object = field(default=None, repr=False, init=False)
     _protect: object = field(default=None, repr=False, init=False)
 
     def load(self):
