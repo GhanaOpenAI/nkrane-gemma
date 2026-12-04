@@ -33,6 +33,8 @@ from typing import Dict, List, Optional, Tuple
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from inference.marker_bracketing import MarkerBracketingMixin
+
 SRC_REPO = "ghanaopenai/ghana-sft-en"
 DST_REPO = "ghanaopenai/ghana-sft-tw"
 WORK = Path("/mnt/volume_d2wey28/projects/nkrane-gemma/ghana-sft-tw")
@@ -44,6 +46,7 @@ BLOCK_ROWS = 512        # rows gathered per translation block (vLLM batching)
 MAX_NEW_TOKENS = 192
 JOB_CHARS = 700          # max NL chars per translation job
 MODEL_REPO = "ghanaopenai/nkrane-gemma-twi-en"
+MODEL_REPO_MARKER = "ghanaopenai/nkrane-mt-marker-en"
 
 ROLE_OUT = {"system": "system", "user": "human", "assistant": "gpt", "tool": "tool"}
 
@@ -180,6 +183,50 @@ def _pack_sentences(chunk: str) -> List[str]:
     return packs
 
 
+class _BracketOnly(MarkerBracketingMixin):
+    """auto_bracket without the Gemma model: marker + protect list + spaCy only.
+    Used by bracket worker processes (cheap enough to run several in parallel)."""
+
+    def __init__(self):
+        from inference.marker_bracketing import BUNDLED_PROTECT
+
+        self.marker_repo = MODEL_REPO_MARKER
+        self.marker_device = "cuda:0"
+        self.noun_vocab_paths = None
+        self.protect_vocab_path = BUNDLED_PROTECT
+        self.use_protect_list = True
+        self._marker = None
+        self._protect = None
+        self._nlp = None
+        self._vocab = self._load_vocab_paths()
+
+
+_WORKER = None
+_BRACKET_POOL = None
+_POOL_WORKERS = 0
+
+
+def _init_bracket_worker() -> None:
+    global _WORKER
+    _WORKER = _BracketOnly()
+
+
+def _bracket_one(text: str):
+    if _alpha_count(text) < MIN_ALPHA:
+        return (text, [])
+    return _WORKER.auto_bracket(text)
+
+
+def get_bracket_pool(workers: int):
+    global _BRACKET_POOL
+    if _BRACKET_POOL is None:
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")   # fork would corrupt the parent's CUDA state
+        _BRACKET_POOL = ctx.Pool(processes=workers, initializer=_init_bracket_worker)
+    return _BRACKET_POOL
+
+
 class Translator:
     """Batched en->tw generation with the nkrane prompt + auto-bracketing.
 
@@ -246,13 +293,20 @@ class Translator:
         out = TAG_RE.sub(lambda m: m.group(1), fixed)
         return out.replace("<", "").replace(">", "").strip()
 
+    def _bracket_pairs(self, texts: List[str]):
+        """auto_bracket for every text, optionally via the worker pool."""
+        if _POOL_WORKERS > 0 and len(texts) > 1:
+            pool = get_bracket_pool(_POOL_WORKERS)
+            return pool.map(_bracket_one, texts, chunksize=16)
+        return [self.tr.auto_bracket(t) if _alpha_count(t) >= MIN_ALPHA else (t, [])
+                for t in texts]
+
     def _generate(self, texts: List[str]) -> List[str]:
         if self.engine == "vllm":
             return self._generate_vllm(texts)
         torch = self.torch
         n = len(texts)
-        pairs = [self.tr.auto_bracket(t) if _alpha_count(t) >= MIN_ALPHA else (t, [])
-                 for t in texts]
+        pairs = self._bracket_pairs(texts)
         bracketed = [p[0] for p in pairs]
         phrases = [p[1] for p in pairs]
         prompts = [f"{self.prefix}{b}{self.suffix}" for b in bracketed]
@@ -292,8 +346,7 @@ class Translator:
     def _generate_vllm(self, texts: List[str]) -> List[str]:
         from vllm import SamplingParams
 
-        pairs = [self.tr.auto_bracket(t) if _alpha_count(t) >= MIN_ALPHA else (t, [])
-                 for t in texts]
+        pairs = self._bracket_pairs(texts)
         bracketed = [p[0] for p in pairs]
         phrases = [p[1] for p in pairs]
         prompts = [f"{self.prefix}{b}{self.suffix}" for b in bracketed]
@@ -301,7 +354,7 @@ class Translator:
         def run(prs: List[str], budget: int):
             params = SamplingParams(max_tokens=budget, temperature=0.0,
                                     stop=["<end_of_turn>"])
-            return self.tr._llm.generate(prs, params)
+            return self.tr._llm.generate(prs, params, use_tqdm=False)
 
         outs = run(prompts, self.max_new)
         raws = [o.outputs[0].text for o in outs]
@@ -454,10 +507,14 @@ def main() -> None:
     ap.add_argument("--no-upload", action="store_true")
     ap.add_argument("--work", default=str(WORK))
     ap.add_argument("--engine", choices=["vllm", "hf"], default="vllm")
+    ap.add_argument("--bracket-workers", type=int, default=8,
+                    help="processes for the spaCy/marker bracketing stage (0 = in-process)")
     ap.add_argument("--max-new", type=int, default=MAX_NEW_TOKENS)
     args = ap.parse_args()
     WORK = Path(args.work)
     CHECKPOINT_ROWS, CHECKPOINT_SECS = args.checkpoint_rows, args.checkpoint_secs
+    global _POOL_WORKERS
+    _POOL_WORKERS = args.bracket_workers
 
     from huggingface_hub import HfApi, hf_hub_download
 
@@ -542,6 +599,13 @@ def main() -> None:
                             repo_id=DST_REPO, repo_type="dataset")
         st["final"] = True
         progress.save()
+        if not args.no_upload:
+            for pi in range(st["parts"]):
+                try:
+                    api.delete_file(path_in_repo=f"_parts/{subset}/{name}.part-{pi:05d}.parquet",
+                                    repo_id=DST_REPO, repo_type="dataset")
+                except Exception:
+                    pass
         print(f"[final] {rel}: {tbl.num_rows} rows", flush=True)
 
     for rel in files:
@@ -553,6 +617,17 @@ def main() -> None:
         table = pq.read_table(local)
         st["rows_total"] = table.num_rows
         schema = table.schema
+
+        def extend_schema(s: pa.Schema) -> pa.Schema:
+            """Add <col>_en columns carrying the untranslated source text."""
+            fields = list(s)
+            if "messages" in s.names and "messages_en" not in s.names:
+                fields.append(pa.field("messages_en", s.field("messages").type))
+            if "conversations" in s.names and "conversations_en" not in s.names:
+                fields.append(pa.field("conversations_en", s.field("conversations").type))
+            return pa.schema(fields)
+
+        out_schema = extend_schema(schema)
         rows_done = st["rows_done"]
         print(f"[shard] {rel}: {table.num_rows} rows, resuming at {rows_done}", flush=True)
 
@@ -565,7 +640,7 @@ def main() -> None:
             nonlocal part_rows, part_idx
             if not part_rows:
                 return
-            tbl = pa.Table.from_pylist(part_rows, schema=schema)
+            tbl = pa.Table.from_pylist(part_rows, schema=out_schema)
             p = out_dir / subset / f"{Path(rel).name}.part-{part_idx:05d}.parquet"
             tmp = p.with_suffix(".tmp")
             pq.write_table(tbl, tmp)
@@ -617,6 +692,9 @@ def main() -> None:
             for ri, row in enumerate(rows):
                 msgs = row.get("messages")
                 if msgs:
+                    # keep the untranslated source alongside the translation
+                    row["messages_en"] = msgs
+                    row["conversations_en"] = row.get("conversations")
                     new_msgs = []
                     for mi, m in enumerate(msgs):
                         content = m.get("content")
