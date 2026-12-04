@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""Translate ghanaopenai/ghana-sft-en (train shards) en->tw with nkrane-gemma.
+
+Output dataset: ghanaopenai/ghana-sft-tw
+
+- Only `train-*.parquet` files are translated (test-* is never touched).
+- Only `messages` content is translated; `conversations` is derived from the
+  translated messages (verified 1:1 with the source), every other column is
+  copied verbatim.
+- Structured content is NEVER sent to the model: tool-call blocks, fenced
+  code, markdown tables, LaTeX math, inline code, URLs, known HTML tags and
+  {placeholders} are protected spans. Within natural-language lines, markdown
+  list/heading markers are detached so formatting survives byte-exactly.
+- Unknown entities are protected with the repo's marker + protect-list
+  pipeline (auto_bracket), then tags are dropped from the output.
+- Checkpoints: 2000-row part files under out/, uploaded every 30 min to
+  `_parts/` (outside the data/ config glob); finished shards are consolidated
+  to `data/<subset>/<file>` so the dataset loads progressively.
+- Resumable via progress.json (local + uploaded).
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+SRC_REPO = "ghanaopenai/ghana-sft-en"
+DST_REPO = "ghanaopenai/ghana-sft-tw"
+WORK = Path("/mnt/volume_d2wey28/projects/nkrane-gemma/ghana-sft-tw")
+
+CHECKPOINT_ROWS = 2000
+CHECKPOINT_SECS = 1800
+BATCH_TOKENS = 32768
+BLOCK_ROWS = 512        # rows gathered per translation block (vLLM batching)
+MAX_NEW_TOKENS = 192
+JOB_CHARS = 700          # max NL chars per translation job
+MODEL_REPO = "ghanaopenai/nkrane-gemma-twi-en"
+
+ROLE_OUT = {"system": "system", "user": "human", "assistant": "gpt", "tool": "tool"}
+
+TAG_RE = re.compile(r"<([^<>]+)>")
+
+# ---------------- protected-span patterns (priority order) ----------------
+PROTECT_PATTERNS = [
+    re.compile(r"<tool_call>.*?</tool_call>", re.S),                                        # tool calls
+    re.compile(r"```.*?```|```[^\n]*\Z", re.S),                        # fenced code
+    re.compile(r"(?m)^[^\S\n]*\|.*\|[^\S\n]*$(?:\n[^\S\n]*\|.*\|[^\S\n]*$)*"),  # md tables
+    re.compile(r"\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)|\\begin\{[a-zA-Z*]+\}.*?\\end\{[a-zA-Z*]+\}", re.S),  # math
+    re.compile(r"`[^`\n]+`"),                                          # inline code
+    re.compile(r"\$(?!\d[\d,.]*\s?(?:million|billion|thousand|trillion|per|each|a|an)\b)[^$\n]{1,150}?\$"),  # $math$ (not $price$)
+    re.compile(r"https?://[^\s)<>\]\"]+"),                             # URLs
+    re.compile(r"</?(?:div|span|p|br|hr|img|a|b|i|em|strong|u|ul|ol|li|table|thead|tbody|tr|td|th|code|pre|sub|sup|h[1-6]|blockquote)\b[^<>]*>"),  # html
+    re.compile(r"\{\{[^{}]*\}\}|\{[A-Za-z_][A-Za-z0-9_]*\}|%[sdf]|\{0\}"),  # placeholders
+]
+LEAD_MARK_RE = re.compile(r"^([^\S\n]{0,6}(?:[-*+•]\s+|\d{1,3}[.)]\s+|#{1,6}\s+|>\s*))")
+TRAIL_BOLD_RE = re.compile(r"(\s*\*{1,3}|\s*_{1,3})$")
+JSON_LINE_RE = re.compile(r"^\s*[\[{].*[\]}]\s*$", re.S)
+
+MIN_ALPHA = 2
+
+
+def _alpha_count(s: str) -> int:
+    return sum(1 for ch in s if ch.isalpha())
+
+
+def _is_proper(phrase: str) -> bool:
+    """True when every word in the phrase is capitalized (person/place name)."""
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", phrase)
+    return bool(words) and all(w[0].isupper() for w in words)
+
+
+def split_structure(text: str) -> List[Tuple[str, str]]:
+    """Split text into ('S', protected) and ('N', natural-language) chunks."""
+    spans: List[Tuple[int, int]] = []
+    for rx in PROTECT_PATTERNS:
+        for m in rx.finditer(text):
+            s, e = m.start(), m.end()
+            if any(s < e2 and s2 < e for s2, e2 in spans):
+                continue
+            spans.append((s, e))
+    spans.sort()
+    out: List[Tuple[str, str]] = []
+    pos = 0
+    for s, e in spans:
+        if s > pos:
+            out.append(("N", text[pos:s]))
+        out.append(("S", text[s:e]))
+        pos = e
+    if pos < len(text):
+        out.append(("N", text[pos:]))
+    return [(k, c) for k, c in out if c]
+
+
+def _is_jsonish(chunk: str) -> bool:
+    t = chunk.strip()
+    if not t or t[0] not in "[{":
+        return False
+    try:
+        json.loads(t)
+        return True
+    except Exception:
+        return False
+
+
+def refine_nl_chunk(chunk: str) -> List[Tuple[str, str]]:
+    """Further split a natural-language chunk: JSON lines stay protected,
+    markdown lead markers are detached, bold trails detached."""
+    parts: List[Tuple[str, str]] = []
+    pos = 0
+    for m in re.finditer(r"[^\n]+\n?", chunk):
+        line = m.group(0)
+        if _is_jsonish(line) or (_alpha_count(line) < MIN_ALPHA and line.strip()):
+            parts.append(("S", line))
+            continue
+        lead = LEAD_MARK_RE.match(line)
+        body = line
+        if lead:
+            parts.append(("S", lead.group(1)))
+            body = line[lead.end():]
+        # detach a trailing bold/italic marker that wraps nothing (e.g. "text.**")
+        trail = TRAIL_BOLD_RE.search(body)
+        if trail and trail.start() < len(body.rstrip()) and body[: trail.start()].strip():
+            core, tail = body[: trail.start()], body[trail.start():]
+        else:
+            core, tail = body, ""
+        if core:
+            parts.append(("N", core))
+        if tail:
+            parts.append(("S", tail))
+        pos = m.end()
+    if pos < len(chunk):
+        parts.append(("N", chunk[pos:]))
+    return [(k, c) for k, c in parts if c]
+
+
+def segment_content(text: str) -> List[Tuple[str, str]]:
+    """Full segmentation of one message content."""
+    out: List[Tuple[str, str]] = []
+    for kind, chunk in split_structure(text):
+        if kind == "S":
+            out.append(("S", chunk))
+        else:
+            out.extend(refine_nl_chunk(chunk))
+    # merge adjacent same-kind chunks and pack long N runs by sentence
+    merged: List[Tuple[str, str]] = []
+    for kind, chunk in out:
+        if merged and merged[-1][0] == kind:
+            merged[-1] = (kind, merged[-1][1] + chunk)
+        else:
+            merged.append((kind, chunk))
+    final: List[Tuple[str, str]] = []
+    for kind, chunk in merged:
+        if kind == "N" and len(chunk) > JOB_CHARS:
+            final.extend(("N", s) for s in _pack_sentences(chunk))
+        else:
+            final.append((kind, chunk))
+    return final
+
+
+def _pack_sentences(chunk: str) -> List[str]:
+    sents = re.split(r"(?<=[.!?])\s+", chunk)
+    packs, cur = [], ""
+    for s in sents:
+        if cur and len(cur) + 1 + len(s) > JOB_CHARS:
+            packs.append(cur)
+            cur = s
+        else:
+            cur = f"{cur} {s}".strip()
+    if cur:
+        packs.append(cur)
+    return packs
+
+
+class Translator:
+    """Batched en->tw generation with the nkrane prompt + auto-bracketing.
+
+    engine="vllm" runs generation through the repo's VllmTranslator (continuous
+    batching, production backend); engine="hf" uses the NkraneTranslator
+    generate() loop."""
+
+    def __init__(self, max_new: int = MAX_NEW_TOKENS, engine: str = "vllm"):
+        import torch
+
+        self.torch = torch
+        self.engine = engine
+        torch.backends.cuda.matmul.allow_tf32 = True
+        if engine == "vllm":
+            from inference.vllm_translator import VllmTranslator
+
+            self.tr = VllmTranslator(model_repo=MODEL_REPO, drop_tags=True)
+            self.tr.load()      # vllm engine + marker + protect list + spaCy
+            self.tok = self.tr._tok
+            self.model = None
+        else:
+            from inference.nkrane_gemma import NkraneTranslator
+
+            self.tr = NkraneTranslator(model_repo=MODEL_REPO, drop_tags=True)
+            self.tr.load()      # model + marker + protect list + spaCy
+            self.tok = self.tr._tok
+            self.model = self.tr._model
+            if self.tok.pad_token_id is None:
+                self.tok.pad_token = self.tok.eos_token
+            self.tok.padding_side = "left"
+        self.eos = self.tok.convert_tokens_to_ids("<end_of_turn>")
+        self.max_new = max_new
+        self.prefix = "<bos><start_of_turn>user\nTranslate the text to Twi: "
+        self.suffix = "<end_of_turn>\n<start_of_turn>model\n"
+        # exact-string translation cache (greedy decoding is deterministic)
+        self.cache: Dict[str, str] = {}
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.tags_repaired = 0
+        self.cache_cap = 8_000_000
+
+    @staticmethod
+    def _rebracket_proper(result: str, phrase: str) -> str:
+        """(unused; kept for reference) wrap `phrase` where not already
+        inside an existing <...> span."""
+        tag_spans = [(m.start(), m.end()) for m in re.finditer(r"<[^<>]+>", result)]
+        hits = [m.start() for m in re.finditer(re.escape(phrase), result)]
+        for s in reversed(hits):
+            e = s + len(phrase)
+            if any(s < te and ts < e for ts, te in tag_spans):
+                continue
+            result = result[:s] + "<" + phrase + ">" + result[e:]
+            tag_spans.append((s, e))
+        return result
+
+    def _repair_tags(self, raw: str, phrases: List[str]) -> str:
+        """Normalize <...> contents to the exact protected phrases via the
+        shared repo logic, then drop the tags. Any angle brackets left after
+        detagging are unpaired model artifacts and are stripped."""
+        before = TAG_RE.findall(raw)
+        fixed = self.tr.repair_tags(raw, phrases)
+        after = TAG_RE.findall(fixed)
+        self.tags_repaired += sum(1 for a, b in zip(before, after) if a != b)
+        out = TAG_RE.sub(lambda m: m.group(1), fixed)
+        return out.replace("<", "").replace(">", "").strip()
+
+    def _generate(self, texts: List[str]) -> List[str]:
+        if self.engine == "vllm":
+            return self._generate_vllm(texts)
+        torch = self.torch
+        n = len(texts)
+        pairs = [self.tr.auto_bracket(t) if _alpha_count(t) >= MIN_ALPHA else (t, [])
+                 for t in texts]
+        bracketed = [p[0] for p in pairs]
+        phrases = [p[1] for p in pairs]
+        prompts = [f"{self.prefix}{b}{self.suffix}" for b in bracketed]
+        enc = self.tok(prompts, return_tensors="pt", padding=True,
+                       add_special_tokens=False).to(self.model.device)
+        in_len = enc["input_ids"].shape[1]
+        with torch.no_grad():
+            gen = self.model.generate(
+                input_ids=enc["input_ids"],
+                attention_mask=enc["attention_mask"],
+                max_new_tokens=self.max_new,
+                do_sample=False,
+                pad_token_id=self.tok.pad_token_id,
+                eos_token_id=self.eos,
+            )
+        outs = []
+        retry_idx = []
+        for i in range(n):
+            gen_len = gen.shape[1] - in_len
+            if gen_len >= self.max_new:        # likely truncated -> retry bigger
+                retry_idx.append(i)
+            outs.append(self.tok.decode(gen[i][in_len:], skip_special_tokens=True))
+        if retry_idx:
+            enc2 = self.tok([prompts[i] for i in retry_idx], return_tensors="pt",
+                            padding=True, add_special_tokens=False).to(self.model.device)
+            in2 = enc2["input_ids"].shape[1]
+            with torch.no_grad():
+                gen2 = self.model.generate(
+                    input_ids=enc2["input_ids"], attention_mask=enc2["attention_mask"],
+                    max_new_tokens=self.max_new * 3, do_sample=False,
+                    pad_token_id=self.tok.pad_token_id, eos_token_id=self.eos)
+            for k, i in enumerate(retry_idx):
+                outs[i] = self.tok.decode(gen2[k][in2:], skip_special_tokens=True)
+        fixed = [self._repair_tags(raw, phr) for raw, phr in zip(outs, phrases)]
+        return [f or t for f, t in zip(fixed, texts)]
+
+    def _generate_vllm(self, texts: List[str]) -> List[str]:
+        from vllm import SamplingParams
+
+        pairs = [self.tr.auto_bracket(t) if _alpha_count(t) >= MIN_ALPHA else (t, [])
+                 for t in texts]
+        bracketed = [p[0] for p in pairs]
+        phrases = [p[1] for p in pairs]
+        prompts = [f"{self.prefix}{b}{self.suffix}" for b in bracketed]
+
+        def run(prs: List[str], budget: int):
+            params = SamplingParams(max_tokens=budget, temperature=0.0,
+                                    stop=["<end_of_turn>"])
+            return self.tr._llm.generate(prs, params)
+
+        outs = run(prompts, self.max_new)
+        raws = [o.outputs[0].text for o in outs]
+        retry_idx = [i for i, o in enumerate(outs)
+                     if o.outputs[0].finish_reason == "length"]
+        if retry_idx:
+            outs2 = run([prompts[i] for i in retry_idx], self.max_new * 3)
+            for k, i in enumerate(retry_idx):
+                raws[i] = outs2[k].outputs[0].text
+        fixed = [self._repair_tags(raw, phr) for raw, phr in zip(raws, phrases)]
+        return [f or t for f, t in zip(fixed, texts)]
+
+    def translate_batch(self, texts: List[str]) -> List[str]:
+        """Translate a list of NL strings; returns same-length list.
+        Deduplicates via an exact-string cache before hitting the GPU."""
+        n = len(texts)
+        if n == 0:
+            return []
+        results: List[Optional[str]] = [None] * n
+        miss_texts: List[str] = []
+        miss_pos: Dict[str, int] = {}
+        slot_of = [-1] * n
+        for i, t in enumerate(texts):
+            if t in self.cache:
+                results[i] = self.cache[t]
+                continue
+            if t not in miss_pos:
+                miss_pos[t] = len(miss_texts)
+                miss_texts.append(t)
+            slot_of[i] = miss_pos[t]
+        if miss_texts:
+            if self.engine == "vllm":
+                # vLLM batches continuously; feed it big prompt lists
+                translated: List[str] = []
+                for k in range(0, len(miss_texts), 2048):
+                    translated.extend(self._generate(miss_texts[k:k + 2048]))
+            else:
+                # HF static batching: pack by a token budget, sorted by length
+                order = sorted(range(len(miss_texts)), key=lambda i: len(miss_texts[i]))
+                translated = [""] * len(miss_texts)
+                batch: List[int] = []
+                budget = 0
+                for i in order:
+                    est = max(8, len(miss_texts[i]) // 3) + 40
+                    if batch and budget + est > BATCH_TOKENS:
+                        res = self._generate([miss_texts[j] for j in batch])
+                        for j, res_txt in zip(batch, res):
+                            translated[j] = res_txt
+                        batch, budget = [], 0
+                    batch.append(i)
+                    budget += est
+                if batch:
+                    res = self._generate([miss_texts[j] for j in batch])
+                    for j, res_txt in zip(batch, res):
+                        translated[j] = res_txt
+            if len(self.cache) < self.cache_cap:
+                for t, r in zip(miss_texts, translated):
+                    self.cache[t] = r
+            for i in range(n):
+                if slot_of[i] >= 0:
+                    results[i] = self.cache[texts[i]]
+        self.cache_hits += n - len(miss_texts)
+        self.cache_misses += len(miss_texts)
+        return [r if r is not None else t for r, t in zip(results, texts)]
+
+
+def translate_message_content(content: str, tr: Translator, stats: Dict[str, int]) -> Tuple[str, int]:
+    """Translate one message content string; returns (new_text, n_jobs)."""
+    if not content or _alpha_count(content) < MIN_ALPHA:
+        return content, 0
+    segs = segment_content(content)
+    if not any(k == "N" and _alpha_count(c) >= MIN_ALPHA for k, c in segs):
+        return content, 0
+    jobs: List[Tuple[int, str]] = []      # (seg_index, text)
+    for idx, (kind, chunk) in enumerate(segs):
+        if kind == "N" and _alpha_count(chunk) >= MIN_ALPHA:
+            jobs.append((idx, chunk))
+    texts = [t for _, t in jobs]
+    # pack jobs into token-budget batches (sorted by length for dense pads)
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    translated: List[str] = [""] * len(texts)
+    batch: List[int] = []
+    budget = 0
+    for i in order:
+        t = texts[i]
+        est = max(8, len(t) // 3) + 40
+        if batch and budget + est > BATCH_TOKENS:
+            res = tr.translate_batch([texts[j] for j in batch])
+            for j, r in zip(batch, res):
+                translated[j] = r
+            batch, budget = [], 0
+        batch.append(i)
+        budget += est
+    if batch:
+        res = tr.translate_batch([texts[j] for j in batch])
+        for j, r in zip(batch, res):
+            translated[j] = r
+    # reassemble
+    out = []
+    for k, (kind, chunk) in enumerate(segs):
+        hit = next((n for n, (si, _) in enumerate(jobs) if si == k), None)
+        out.append(translated[hit] if hit is not None else chunk)
+    new_text = "".join(out)
+    stats["segments"] += len(jobs)
+    return new_text, len(jobs)
+
+
+def derive_conversations(msgs, convs, new_msgs):
+    """conversations mirrors messages 1:1; map translated content by index."""
+    if convs is None:
+        return None
+    out = []
+    for i, c in enumerate(convs):
+        val = c.get("value")
+        if i < len(new_msgs):
+            frm = c.get("from")
+            exp = ROLE_OUT.get(new_msgs[i].get("role"), new_msgs[i].get("role"))
+            if frm == exp:
+                val = new_msgs[i].get("content")
+        out.append({"from": c.get("from"), "value": val})
+    return out
+
+
+class Progress:
+    def __init__(self, path: Path):
+        self.path = path
+        self.data = {"shards": {}}
+        if path.exists():
+            self.data = json.loads(path.read_text())
+
+    def get(self, rel: str, rows_total: int) -> Dict:
+        return self.data["shards"].setdefault(
+            rel, {"rows_total": rows_total, "rows_done": 0, "parts": 0, "final": False,
+                  "uploaded_parts": []})
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=1))
+        os.replace(tmp, self.path)
+
+
+def main() -> None:
+    global WORK, CHECKPOINT_ROWS, CHECKPOINT_SECS
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--limit-shards", type=int, default=0)
+    ap.add_argument("--limit-rows", type=int, default=0, help="rows per shard (benchmark)")
+    ap.add_argument("--checkpoint-rows", type=int, default=CHECKPOINT_ROWS)
+    ap.add_argument("--checkpoint-secs", type=int, default=CHECKPOINT_SECS)
+    ap.add_argument("--only", default="", help="substring filter on shard path")
+    ap.add_argument("--no-upload", action="store_true")
+    ap.add_argument("--work", default=str(WORK))
+    ap.add_argument("--engine", choices=["vllm", "hf"], default="vllm")
+    ap.add_argument("--max-new", type=int, default=MAX_NEW_TOKENS)
+    args = ap.parse_args()
+    WORK = Path(args.work)
+    CHECKPOINT_ROWS, CHECKPOINT_SECS = args.checkpoint_rows, args.checkpoint_secs
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    src_dir = WORK / "src"
+    out_dir = WORK / "out"
+    final_dir = WORK / "final"
+    for d in (src_dir, out_dir, final_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    api = HfApi()
+    if not args.no_upload:
+        api.create_repo(DST_REPO, repo_type="dataset", exist_ok=True)
+
+    info = api.dataset_info(SRC_REPO, files_metadata=True)
+    files = [s.rfilename for s in info.siblings
+             if s.rfilename.startswith("data/") and s.rfilename.endswith(".parquet")
+             and Path(s.rfilename).name.startswith("train-")]
+    files.sort(key=lambda f: (not f.startswith("data/ghana_chat"), f))
+    if args.only:
+        files = [f for f in files if args.only in f]
+    if args.limit_shards:
+        files = files[: args.limit_shards]
+    print(f"[plan] {len(files)} train shards", flush=True)
+
+    progress = Progress(WORK / "progress.json")
+    tr = Translator(max_new=args.max_new, engine=args.engine)
+    stats = {"segments": 0, "rows": 0, "empty_out": 0}
+    t_start = time.time()
+    last_upload = time.time()
+
+    def upload_checkpoint(force: bool = False) -> None:
+        nonlocal last_upload
+        if args.no_upload:
+            return
+        if not force and time.time() - last_upload < CHECKPOINT_SECS:
+            return
+        uploaded_any = False
+        for rel, st in progress.data["shards"].items():
+            subset = Path(rel).parent.name
+            for pi in range(st["parts"]):
+                if pi in st["uploaded_parts"]:
+                    continue
+                p = out_dir / subset / f"{Path(rel).name}.part-{pi:05d}.parquet"
+                if not p.exists():
+                    continue
+                api.upload_file(path_or_fileobj=str(p),
+                                path_in_repo=f"_parts/{subset}/{p.name}",
+                                repo_id=DST_REPO, repo_type="dataset")
+                st["uploaded_parts"].append(pi)
+                uploaded_any = True
+        progress.save()
+        if uploaded_any or force:
+            api.upload_file(path_or_fileobj=str(progress.path), path_in_repo="progress.json",
+                            repo_id=DST_REPO, repo_type="dataset")
+        last_upload = time.time()
+        rate = stats["rows"] / max(1e-9, time.time() - t_start)
+        hit = tr.cache_hits / max(1, tr.cache_hits + tr.cache_misses)
+        print(f"[ckpt] rows={stats['rows']} segs={stats['segments']} "
+              f"rate={rate:.1f} rows/s cache_hit={hit:.0%} repaired={tr.tags_repaired} "
+              f"elapsed={(time.time()-t_start)/60:.0f}min", flush=True)
+
+    def finalize_shard(rel: str, schema: pa.Schema) -> None:
+        st = progress.get(rel, 0)
+        subset = Path(rel).parent.name
+        name = Path(rel).name
+        tables = []
+        for pi in range(st["parts"]):
+            p = out_dir / subset / f"{name}.part-{pi:05d}.parquet"
+            if not p.exists():
+                if args.no_upload:
+                    raise RuntimeError(f"missing part {p}")
+                hf_hub_download(repo_id=DST_REPO, repo_type="dataset",
+                                filename=f"_parts/{subset}/{p.name}",
+                                local_dir=str(WORK / "parts_dl"))
+                p = WORK / "parts_dl" / f"_parts/{subset}/{p.name}"
+            tables.append(pq.read_table(p))
+        tbl = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+        dest = final_dir / subset / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(tbl, dest)
+        if not args.no_upload:
+            api.upload_file(path_or_fileobj=str(dest), path_in_repo=rel,
+                            repo_id=DST_REPO, repo_type="dataset")
+        st["final"] = True
+        progress.save()
+        print(f"[final] {rel}: {tbl.num_rows} rows", flush=True)
+
+    for rel in files:
+        st = progress.get(rel, 0)
+        if st["final"]:
+            continue
+        local = hf_hub_download(repo_id=SRC_REPO, repo_type="dataset", filename=rel,
+                                local_dir=str(src_dir))
+        table = pq.read_table(local)
+        st["rows_total"] = table.num_rows
+        schema = table.schema
+        rows_done = st["rows_done"]
+        print(f"[shard] {rel}: {table.num_rows} rows, resuming at {rows_done}", flush=True)
+
+        part_rows: List[dict] = []
+        part_idx = st["parts"]
+        subset = Path(rel).parent.name
+        (out_dir / subset).mkdir(parents=True, exist_ok=True)
+
+        def flush_part() -> None:
+            nonlocal part_rows, part_idx
+            if not part_rows:
+                return
+            tbl = pa.Table.from_pylist(part_rows, schema=schema)
+            p = out_dir / subset / f"{Path(rel).name}.part-{part_idx:05d}.parquet"
+            tmp = p.with_suffix(".tmp")
+            pq.write_table(tbl, tmp)
+            os.replace(tmp, p)
+            st["parts"] = part_idx + 1
+            st["rows_done"] = rows_done
+            progress.save()
+            print(f"[part] {p.name}: {tbl.num_rows} rows (done {st['rows_done']})", flush=True)
+            part_rows = []
+            part_idx += 1
+
+        start_row = rows_done
+        r = start_row
+        while r < table.num_rows:
+            if args.limit_rows and (r - start_row) >= args.limit_rows:
+                break
+            block_end = min(r + BLOCK_ROWS, table.num_rows)
+            if args.limit_rows:
+                block_end = min(block_end, start_row + args.limit_rows)
+            rows = [{k: table.column(k)[rr].as_py() for k in schema.names}
+                    for rr in range(r, block_end)]
+            # gather every natural-language segment in the block, translate
+            # them in bulk (the cache dedups repeats), then reassemble
+            seg_cache: Dict[Tuple[int, int], List[Tuple[str, str]]] = {}
+            job_list: List[Tuple[int, int, int, str]] = []
+            for ri, row in enumerate(rows):
+                msgs = row.get("messages")
+                if not msgs:
+                    continue
+                for mi, m in enumerate(msgs):
+                    content = m.get("content")
+                    if not (isinstance(content, str) and content):
+                        continue
+                    if _alpha_count(content) < MIN_ALPHA:
+                        continue
+                    segs = segment_content(content)
+                    if not any(kind == "N" and _alpha_count(x) >= MIN_ALPHA
+                               for kind, x in segs):
+                        continue
+                    seg_cache[(ri, mi)] = segs
+                    for si, (kind, chunk) in enumerate(segs):
+                        if kind == "N" and _alpha_count(chunk) >= MIN_ALPHA:
+                            job_list.append((ri, mi, si, chunk))
+            if job_list:
+                translated = tr.translate_batch([t for *_, t in job_list])
+                for (ri, mi, si, _), new in zip(job_list, translated):
+                    seg_cache[(ri, mi)][si] = ("N", new)
+                stats["segments"] += len(job_list)
+            for ri, row in enumerate(rows):
+                msgs = row.get("messages")
+                if msgs:
+                    new_msgs = []
+                    for mi, m in enumerate(msgs):
+                        content = m.get("content")
+                        if (ri, mi) in seg_cache:
+                            new_msgs.append({
+                                "role": m.get("role"),
+                                "content": "".join(c for _, c in seg_cache[(ri, mi)])})
+                        else:
+                            new_msgs.append({"role": m.get("role"), "content": content})
+                    row["messages"] = new_msgs
+                    row["conversations"] = derive_conversations(
+                        msgs, row.get("conversations"), new_msgs)
+                part_rows.append(row)
+                rows_done += 1
+                stats["rows"] += 1
+                if len(part_rows) >= CHECKPOINT_ROWS:
+                    flush_part()
+                    upload_checkpoint()
+            r = block_end
+        flush_part()
+        finalize_shard(rel, schema)
+        upload_checkpoint(force=True)
+        del table
+
+    hit = tr.cache_hits / max(1, tr.cache_hits + tr.cache_misses)
+    print(f"[stats] rows={stats['rows']} segs={stats['segments']} "
+          f"unique_translated={tr.cache_misses} cache_hit={hit:.0%} "
+          f"tags_repaired={tr.tags_repaired} elapsed={(time.time()-t_start)/60:.1f}min",
+          flush=True)
+    upload_checkpoint(force=True)
+    print("[done] all shards", flush=True)
+
+
+if __name__ == "__main__":
+    main()
