@@ -509,6 +509,10 @@ def main() -> None:
     ap.add_argument("--engine", choices=["vllm", "hf"], default="vllm")
     ap.add_argument("--bracket-workers", type=int, default=8,
                     help="processes for the spaCy/marker bracketing stage (0 = in-process)")
+    ap.add_argument("--rest-frac", type=float, default=1.0,
+                    help="sampling: translate all ghana_chat rows plus a stratified sample "
+                         "of the other subsets totalling REST_FRAC * ghana_chat rows "
+                         "(1.0 = translate everything)")
     ap.add_argument("--max-new", type=int, default=MAX_NEW_TOKENS)
     args = ap.parse_args()
     WORK = Path(args.work)
@@ -539,6 +543,51 @@ def main() -> None:
     print(f"[plan] {len(files)} train shards", flush=True)
 
     progress = Progress(WORK / "progress.json")
+
+    def count_parquet_rows(rel: str) -> int:
+        local = src_dir / rel
+        if not local.exists():
+            hf_hub_download(repo_id=SRC_REPO, repo_type="dataset", filename=rel,
+                            local_dir=str(src_dir))
+            local = src_dir / rel
+        return pq.ParquetFile(local).metadata.num_rows
+
+    def build_plan(frac: float) -> Dict:
+        """ghana_chat in full; the rest stratified to frac * ghana_chat rows."""
+        if "plan" in progress.data and progress.data["plan"].get("_frac") == frac:
+            return progress.data["plan"]
+        counts = {}
+        for rel in files:
+            counts[rel] = count_parquet_rows(rel)
+        ghana = [f for f in files if "/ghana_chat/" in f]
+        rest = [f for f in files if "/ghana_chat/" not in f]
+        ghana_total = sum(counts[f] for f in ghana)
+        rest_total = sum(counts[f] for f in rest)
+        rest_target = round(ghana_total * frac)
+        plan: Dict = {"_frac": frac, "ghana_total": ghana_total,
+                      "rest_target": rest_target, "shards": {}}
+        for f in ghana:
+            plan["shards"][f] = {"mode": "all", "rows_total": counts[f]}
+        remaining = rest_target
+        for i, f in enumerate(rest):
+            if i == len(rest) - 1:
+                n = remaining
+            else:
+                n = min(remaining, round(rest_target * counts[f] / max(1, rest_total)))
+            n = max(0, min(n, counts[f], remaining))
+            remaining -= n
+            stride = max(1, round(counts[f] / n)) if n > 0 else 0
+            plan["shards"][f] = {"mode": "sample" if n < counts[f] else "all",
+                                 "target": n, "stride": stride,
+                                 "rows_total": counts[f]}
+        progress.data["plan"] = plan
+        progress.save()
+        print(f"[plan] ghana_total={ghana_total} rest_total={rest_total} "
+              f"rest_target={rest_target} (frac={frac})", flush=True)
+        return plan
+
+    plan = build_plan(args.rest_frac) if args.rest_frac < 1.0 else None
+
     tr = Translator(max_new=args.max_new, engine=args.engine)
     stats = {"segments": 0, "rows": 0, "empty_out": 0}
     t_start = time.time()
@@ -629,7 +678,16 @@ def main() -> None:
 
         out_schema = extend_schema(schema)
         rows_done = st["rows_done"]
-        print(f"[shard] {rel}: {table.num_rows} rows, resuming at {rows_done}", flush=True)
+        pinfo = (plan["shards"].get(rel) if plan else None) or {"mode": "all"}
+
+        def keep_src(src_r: int) -> bool:
+            if pinfo.get("mode") != "sample":
+                return True
+            stride = pinfo.get("stride", 1)
+            return stride > 0 and (src_r % stride) == 0
+
+        print(f"[shard] {rel}: {table.num_rows} rows, resuming at {rows_done}, "
+              f"mode={pinfo.get('mode')} target={pinfo.get('target', 'all')}", flush=True)
 
         part_rows: List[dict] = []
         part_idx = st["parts"]
@@ -660,8 +718,11 @@ def main() -> None:
             block_end = min(r + BLOCK_ROWS, table.num_rows)
             if args.limit_rows:
                 block_end = min(block_end, start_row + args.limit_rows)
-            rows = [{k: table.column(k)[rr].as_py() for k in schema.names}
-                    for rr in range(r, block_end)]
+            rows = []
+            for rr in range(r, block_end):
+                if not keep_src(rr):
+                    continue
+                rows.append({k: table.column(k)[rr].as_py() for k in schema.names})
             # gather every natural-language segment in the block, translate
             # them in bulk (the cache dedups repeats), then reassemble
             seg_cache: Dict[Tuple[int, int], List[Tuple[str, str]]] = {}
@@ -708,11 +769,11 @@ def main() -> None:
                     row["conversations"] = derive_conversations(
                         msgs, row.get("conversations"), new_msgs)
                 part_rows.append(row)
-                rows_done += 1
                 stats["rows"] += 1
                 if len(part_rows) >= CHECKPOINT_ROWS:
                     flush_part()
                     upload_checkpoint()
+            rows_done = block_end
             r = block_end
         flush_part()
         finalize_shard(rel, schema)

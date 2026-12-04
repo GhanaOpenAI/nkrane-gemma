@@ -5,7 +5,7 @@ End-to-end jobs built on the `inference/` package.
 ## translate_ghana_sft.py
 
 Translates [`ghanaopenai/ghana-sft-en`](https://huggingface.co/datasets/ghanaopenai/ghana-sft-en)
-(3.83M train rows) to Twi with nkrane-gemma and pushes the result to
+to Twi with nkrane-gemma and pushes the result to
 `ghanaopenai/ghana-sft-tw`, checkpointing every 30 minutes.
 
 ```bash
@@ -19,6 +19,10 @@ python recipes/translate_ghana_sft.py --engine hf
 Key properties:
 
 - **Train rows only** — `train-*.parquet` shards; `test-*` is never touched.
+- **Sampling (`--rest-frac`)** — with `--rest-frac 0.5`, all `ghana_chat` rows
+  are translated plus a deterministic stride sample of the other subsets
+  totalling 50% of the ghana_chat row count; per-shard targets are stored in
+  `progress.json` so the sample is reproducible.
 - **Structure preservation** — tool-call blocks, fenced code, JSON, LaTeX,
   inline code, URLs, known HTML tags, markdown tables and `{placeholders}` are
   never sent to the model; markdown list/heading markers are detached and
@@ -29,8 +33,9 @@ Key properties:
   span byte-exact.
 - **Dedup cache** — repeated segments (e.g. identical system prompts) are
   translated once; greedy decoding makes this safe.
-- **Only `messages` is translated** — `conversations` is derived from the
-  translated messages (verified 1:1), all other columns are copied verbatim.
+- **Dual columns** — only `messages` is translated; the output keeps the
+  source as `messages_en` / `conversations_en` alongside the translated
+  `messages` / `conversations` (derived 1:1); all other columns verbatim.
 - **Checkpoints** — 2,000-row part files under `out/`, uploaded every 30 min to
   `_parts/` in the target repo (outside the `data/` config glob); finished
   shards are consolidated to `data/<subset>/<file>` so the dataset loads
