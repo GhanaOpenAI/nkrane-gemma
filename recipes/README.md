@@ -19,10 +19,10 @@ python recipes/translate_ghana_sft.py --engine hf
 Key properties:
 
 - **Train rows only** — `train-*.parquet` shards; `test-*` is never touched.
-- **Sampling (`--rest-frac`)** — with `--rest-frac 0.5`, all `ghana_chat` rows
-  are translated plus a deterministic stride sample of the other subsets
-  totalling 50% of the ghana_chat row count; per-shard targets are stored in
-  `progress.json` so the sample is reproducible.
+- **Sampling (`--rest-frac`)** — with `--rest-frac 1.0` (balanced 50/50), all
+  `ghana_chat` rows are translated plus a deterministic stride sample of the
+  other subsets totalling the same row count; per-shard targets are stored
+  in `progress.json` so the sample is reproducible.
 - **Structure preservation** — tool-call blocks, fenced code, JSON, LaTeX,
   inline code, URLs, known HTML tags, markdown tables and `{placeholders}` are
   never sent to the model; markdown list/heading markers are detached and
