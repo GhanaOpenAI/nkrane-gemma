@@ -127,6 +127,8 @@ class NkraneTranslator(MarkerBracketingMixin):
                 eos_token_id=self._tok.convert_tokens_to_ids("<end_of_turn>"),
             )
         raw = self._tok.decode(gen[0][enc["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+        # force protected entities through byte-exact before tag handling
+        raw = self.repair_tags(raw, auto)
 
         bracketed_out = [m.group(1) for m in TAG_RE.finditer(raw)]
         out = raw

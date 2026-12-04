@@ -104,6 +104,8 @@ class VllmTranslator(MarkerBracketingMixin):
             text, auto = self.auto_bracket(text)
         raw = self._raw([self._prompt(text, direction)],
                         int(max_new_tokens or self.max_new_tokens))[0]
+        # force protected entities through byte-exact before tag handling
+        raw = self.repair_tags(raw, auto)
         bracketed_out = [m.group(1) for m in __import__("re").finditer(r"<([^<>]+)>", raw)]
         out = raw
         if drop:
@@ -132,6 +134,7 @@ class VllmTranslator(MarkerBracketingMixin):
                 autos.append([])
             prepared.append(self._prompt(t, direction))
         raws = self._raw(prepared, int(kw.pop("max_new_tokens", self.max_new_tokens)))
+        raws = [self.repair_tags(r, a) for r, a in zip(raws, autos)]
         if kw.get("return_info"):
             return {"translations": [self._strip(r) if drop else r for r in raws],
                     "raw": raws, "auto_bracketed": autos, "direction": direction}
