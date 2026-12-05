@@ -180,7 +180,17 @@ def _pack_sentences(chunk: str) -> List[str]:
             cur = f"{cur} {s}".strip()
     if cur:
         packs.append(cur)
-    return packs
+    # hard-split any pack still over JOB_CHARS (single huge "sentence")
+    out = []
+    for p in packs:
+        while len(p) > JOB_CHARS:
+            cut = p.rfind(" ", JOB_CHARS // 2, JOB_CHARS)
+            if cut <= 0:
+                cut = JOB_CHARS
+            out.append(p[:cut])
+            p = p[cut:].lstrip()
+        out.append(p)
+    return out
 
 
 class _BracketOnly(MarkerBracketingMixin):
@@ -243,7 +253,8 @@ class Translator:
         if engine == "vllm":
             from inference.vllm_translator import VllmTranslator
 
-            self.tr = VllmTranslator(model_repo=MODEL_REPO, drop_tags=True)
+            self.tr = VllmTranslator(model_repo=MODEL_REPO, drop_tags=True,
+                                     max_model_len=3072)
             self.tr.load()      # vllm engine + marker + protect list + spaCy
             self.tok = self.tr._tok
             self.model = None
@@ -509,10 +520,10 @@ def main() -> None:
     ap.add_argument("--engine", choices=["vllm", "hf"], default="vllm")
     ap.add_argument("--bracket-workers", type=int, default=8,
                     help="processes for the spaCy/marker bracketing stage (0 = in-process)")
-    ap.add_argument("--rest-frac", type=float, default=1.0,
+    ap.add_argument("--rest-frac", type=float, default=None,
                     help="sampling: translate all ghana_chat rows plus a stratified sample "
                          "of the other subsets totalling REST_FRAC * ghana_chat rows "
-                         "(1.0 = translate everything)")
+                         "(1.0 = balanced 50/50; omit to translate everything)")
     ap.add_argument("--max-new", type=int, default=MAX_NEW_TOKENS)
     args = ap.parse_args()
     WORK = Path(args.work)
@@ -586,7 +597,7 @@ def main() -> None:
               f"rest_target={rest_target} (frac={frac})", flush=True)
         return plan
 
-    plan = build_plan(args.rest_frac) if args.rest_frac < 1.0 else None
+    plan = build_plan(args.rest_frac) if args.rest_frac is not None else None
 
     tr = Translator(max_new=args.max_new, engine=args.engine)
     stats = {"segments": 0, "rows": 0, "empty_out": 0}
