@@ -33,6 +33,8 @@ Key properties:
   span byte-exact.
 - **Dedup cache** — repeated segments (e.g. identical system prompts) are
   translated once; greedy decoding makes this safe.
+- **ghana_chat tool context stays English** — retrieved search reports
+  (`tool` turns) are context, not model speech, and are never translated.
 - **Dual columns** — only `messages` is translated; the output keeps the
   source as `messages_en` / `conversations_en` alongside the translated
   `messages` / `conversations` (derived 1:1); all other columns verbatim.

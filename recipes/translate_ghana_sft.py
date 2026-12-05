@@ -699,6 +699,8 @@ def main() -> None:
         out_schema = extend_schema(schema)
         rows_done = st["rows_done"]
         pinfo = (plan["shards"].get(rel) if plan else None) or {"mode": "all"}
+        # ghana_chat tool messages are retrieved search context: keep English
+        keep_tool_english = "/ghana_chat/" in rel
 
         def keep_src(src_r: int) -> bool:
             if pinfo.get("mode") != "sample":
@@ -754,6 +756,8 @@ def main() -> None:
                 for mi, m in enumerate(msgs):
                     content = m.get("content")
                     if not (isinstance(content, str) and content):
+                        continue
+                    if keep_tool_english and m.get("role") == "tool":
                         continue
                     if _alpha_count(content) < MIN_ALPHA:
                         continue
