@@ -651,9 +651,18 @@ def main() -> None:
                 p = WORK / "parts_dl" / f"_parts/{subset}/{p.name}"
             tables.append(pq.read_table(p))
         tbl = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+        # crash-resume can re-translate a block; drop duplicate rows by id
+        if "id" in tbl.column_names:
+            ids = tbl.column("id").to_pylist()
+            seen_ids: Set[str] = set()
+            keep_idx = [i for i, x in enumerate(ids) if not (x in seen_ids or seen_ids.add(x))]
+            if len(keep_idx) < tbl.num_rows:
+                print(f"[final] {rel}: dropping {tbl.num_rows - len(keep_idx)} duplicate rows",
+                      flush=True)
+                tbl = tbl.take(keep_idx)
         dest = final_dir / subset / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(tbl, dest)
+        pq.write_table(tbl, dest, row_group_size=256)
         if not args.no_upload:
             api.upload_file(path_or_fileobj=str(dest), path_in_repo=rel,
                             repo_id=DST_REPO, repo_type="dataset")
@@ -712,7 +721,7 @@ def main() -> None:
             tbl = pa.Table.from_pylist(part_rows, schema=out_schema)
             p = out_dir / subset / f"{Path(rel).name}.part-{part_idx:05d}.parquet"
             tmp = p.with_suffix(".tmp")
-            pq.write_table(tbl, tmp)
+            pq.write_table(tbl, tmp, row_group_size=256)
             os.replace(tmp, p)
             st["parts"] = part_idx + 1
             st["rows_done"] = rows_done
