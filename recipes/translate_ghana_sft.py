@@ -346,7 +346,8 @@ class Translator:
             from inference.vllm_translator import VllmTranslator
 
             self.tr = VllmTranslator(model_repo=MODEL_REPO, drop_tags=True,
-                                     max_model_len=3072)
+                                     max_model_len=3072,
+                                     gpu_memory_utilization=0.65)
             self.tr.load()      # vllm engine + marker + protect list + spaCy
             self.tok = self.tr._tok
             self.model = None
