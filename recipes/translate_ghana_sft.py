@@ -242,14 +242,11 @@ def build_union_schema(files: List[str], src_dir: Path, hf_hub_download) -> "pa.
             else:
                 fields.append((f.name, f.type))
     types = dict(fields)
-    # one canonical format: OpenAI-style messages (role/content/reasoning_content),
-    # with the English parallel as messages_en; ShareGPT duplicates are dropped
-    base = [(n, t) for n, t in fields if n not in ("conversations", "conversations_en")]
-    out: List[Tuple[str, object]] = []
-    for n, t in base:
-        out.append((n, t))
-        if n == "messages":
-            out.append(("messages_en", types["messages"]))
+    # final schema: identity/provenance + training turns (Twi) + parallel English
+    keep = ["id", "source", "subset", "messages", "messages_en"]
+    msg_t = types["messages"]
+    out = [(n, msg_t if n == "messages_en" else types.get(n, pa.string()))
+           for n in keep]
     return pa.schema([pa.field(n, t, nullable=True) for n, t in out])
 
 
@@ -717,10 +714,13 @@ def main() -> None:
                                   operations=ops, commit_message=message)
                 return True
             except Exception as e:
-                print(f"[upload] attempt {attempt + 1}/{attempts} failed: "
-                      f"{type(e).__name__}", flush=True)
+                msg = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
+                print(f"[upload] attempt {attempt + 1}/{attempts} failed: {msg}",
+                      flush=True)
+                if "EntryNotFound" in msg or "404" in msg:
+                    return False          # missing file (e.g. parts already gone)
                 if attempt < attempts - 1:
-                    time.sleep(300)
+                    time.sleep(min(30 * (attempt + 1), 120))
         return False
 
     def upload_checkpoint(force: bool = False) -> None:
@@ -859,6 +859,8 @@ def main() -> None:
             return pa.schema(fields)
 
         out_schema = extend_schema(schema)
+        need_cols = [n for n in ("id", "source", "subset", "messages")
+                     if n in schema.names]
         rows_done = st["rows_done"]
         pinfo = (plan["shards"].get(rel) if plan else None) or {"mode": "all"}
 
@@ -904,7 +906,7 @@ def main() -> None:
             for rr in range(r, block_end):
                 if not keep_src(rr):
                     continue
-                rows.append({k: table.column(k)[rr].as_py() for k in schema.names})
+                rows.append({k: table.column(k)[rr].as_py() for k in need_cols})
             # gather every natural-language segment in the block, translate
             # them in bulk (the cache dedups repeats), then reassemble
             seg_cache: Dict[Tuple[int, int], List[Tuple[str, str]]] = {}
