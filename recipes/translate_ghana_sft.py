@@ -42,7 +42,7 @@ WORK = Path("/mnt/volume_d2wey28/projects/nkrane-gemma/ghana-sft-tw")
 CHECKPOINT_ROWS = 2000
 CHECKPOINT_SECS = 1800
 BATCH_TOKENS = 32768
-BLOCK_ROWS = 512        # rows gathered per translation block (vLLM batching)
+BLOCK_ROWS = 1024       # rows gathered per translation block (vLLM batching)
 MAX_NEW_TOKENS = 192
 JOB_CHARS = 700          # max NL chars per translation job
 MODEL_REPO = "ghanaopenai/nkrane-gemma-twi-en"
@@ -347,7 +347,7 @@ class Translator:
 
             self.tr = VllmTranslator(model_repo=MODEL_REPO, drop_tags=True,
                                      max_model_len=3072,
-                                     gpu_memory_utilization=0.65)
+                                     gpu_memory_utilization=0.80)
             self.tr.load()      # vllm engine + marker + protect list + spaCy
             self.tok = self.tr._tok
             self.model = None
@@ -371,6 +371,8 @@ class Translator:
         self.cache_misses = 0
         self.tags_repaired = 0
         self.cache_cap = 8_000_000
+        self.t_bracket = 0.0
+        self.t_generate = 0.0
 
     @staticmethod
     def _rebracket_proper(result: str, phrase: str) -> str:
@@ -399,11 +401,15 @@ class Translator:
 
     def _bracket_pairs(self, texts: List[str]):
         """auto_bracket for every text, optionally via the worker pool."""
+        t0 = time.time()
         if _POOL_WORKERS > 0 and len(texts) > 1:
             pool = get_bracket_pool(_POOL_WORKERS)
-            return pool.map(_bracket_one, texts, chunksize=16)
-        return [self.tr.auto_bracket(t) if _alpha_count(t) >= MIN_ALPHA else (t, [])
-                for t in texts]
+            out = pool.map(_bracket_one, texts, chunksize=16)
+        else:
+            out = [self.tr.auto_bracket(t) if _alpha_count(t) >= MIN_ALPHA else (t, [])
+                   for t in texts]
+        self.t_bracket += time.time() - t0
+        return out
 
     def _generate(self, texts: List[str]) -> List[str]:
         if self.engine == "vllm":
@@ -460,7 +466,9 @@ class Translator:
                                     stop=["<end_of_turn>"])
             return self.tr._llm.generate(prs, params, use_tqdm=False)
 
+        t0 = time.time()
         outs = run(prompts, self.max_new)
+        self.t_generate += time.time() - t0
         raws = [o.outputs[0].text for o in outs]
         retry_idx = [i for i, o in enumerate(outs)
                      if o.outputs[0].finish_reason == "length"]
@@ -611,7 +619,7 @@ def main() -> None:
     ap.add_argument("--no-upload", action="store_true")
     ap.add_argument("--work", default=str(WORK))
     ap.add_argument("--engine", choices=["vllm", "hf"], default="vllm")
-    ap.add_argument("--bracket-workers", type=int, default=8,
+    ap.add_argument("--bracket-workers", type=int, default=12,
                     help="processes for the spaCy/marker bracketing stage (0 = in-process)")
     ap.add_argument("--rest-frac", type=float, default=None,
                     help="sampling: translate all ghana_chat rows plus a stratified sample "
@@ -929,6 +937,9 @@ def main() -> None:
                 for (ri, mi, si, _), new in zip(job_list, translated):
                     seg_cache[(ri, mi)][si] = ("N", new)
                 stats["segments"] += len(job_list)
+                print(f"[block] kept={len(rows)} jobs={len(job_list)} "
+                      f"bracket={tr.t_bracket:.1f}s gen={tr.t_generate:.1f}s",
+                      flush=True)
             for ri, row in enumerate(rows):
                 msgs = row.get("messages")
                 if msgs:
