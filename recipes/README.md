@@ -35,6 +35,9 @@ Key properties:
   translated once; greedy decoding makes this safe.
 - **ghana_chat tool context stays English** — retrieved search reports
   (`tool` turns) are context, not model speech, and are never translated.
+- **Unified schema** — every output file shares one schema (the union of the
+  source subsets' columns plus `messages_en`/`conversations_en`; fields a
+  subset lacks stay null) so the HF viewer loads all subsets as one split.
 - **Dual columns** — only `messages` is translated; the output keeps the
   source as `messages_en` / `conversations_en` alongside the translated
   `messages` / `conversations` (derived 1:1); all other columns verbatim.

@@ -193,6 +193,71 @@ def _pack_sentences(chunk: str) -> List[str]:
     return out
 
 
+def _merge_types(t1, t2):
+    """Union of two Arrow types: list/struct children merge by name, message
+    lists gain each other's fields, primitives keep the first."""
+    if t1 is None or t2 is None:
+        return t1 or t2
+    if t1 == t2:
+        return t1
+    if pa.types.is_list(t1) and pa.types.is_list(t2):
+        return pa.list_(_merge_types(t1.field(0).type, t2.field(0).type))
+    if pa.types.is_struct(t1) and pa.types.is_struct(t2):
+        names = [f.name for f in t1]
+        types = [f.type for f in t1]
+        for f in t2:
+            if f.name in names:
+                i = names.index(f.name)
+                types[i] = _merge_types(types[i], f.type)
+            else:
+                names.append(f.name)
+                types.append(f.type)
+        return pa.struct([pa.field(n, t, nullable=True) for n, t in zip(names, types)])
+    return t1
+
+
+def build_union_schema(files: List[str], src_dir: Path, hf_hub_download) -> "pa.Schema":
+    """One output schema for every shard: union of the source subsets'
+    columns (ghana_chat first for stable order) plus messages_en/
+    conversations_en. Absent fields stay null, so the HF viewer loads
+    heterogeneous subsets as a single split."""
+    subsets: Dict[str, str] = {}
+    for rel in files:
+        subsets.setdefault(rel.split("/")[1], rel)
+    names = sorted(subsets)
+    if "ghana_chat" in names:
+        names = ["ghana_chat"] + [n for n in names if n != "ghana_chat"]
+    fields: List[Tuple[str, object]] = []
+    for d in names:
+        rel = subsets[d]
+        if not (src_dir / rel).exists():
+            hf_hub_download(repo_id=SRC_REPO, repo_type="dataset", filename=rel,
+                            local_dir=str(src_dir))
+        sch = pq.ParquetFile(src_dir / rel).schema_arrow
+        for f in sch:
+            existing = [n for n, _ in fields]
+            if f.name in existing:
+                i = existing.index(f.name)
+                fields[i] = (f.name, _merge_types(fields[i][1], f.type))
+            else:
+                fields.append((f.name, f.type))
+    types = dict(fields)
+    fields.append(("messages_en", types["messages"]))
+    fields.append(("conversations_en", types["conversations"]))
+    return pa.schema([pa.field(n, t, nullable=True) for n, t in fields])
+
+
+def normalize_to_schema(tbl: "pa.Table", out_schema: "pa.Schema") -> "pa.Table":
+    """Project any table (old per-subset schema or union) onto out_schema."""
+    if tbl.schema.equals(out_schema):
+        return tbl
+    try:
+        return tbl.cast(out_schema)
+    except Exception:
+        rows = [{n: r.get(n) for n in out_schema.names} for r in tbl.to_pylist()]
+        return pa.Table.from_pylist(rows, schema=out_schema)
+
+
 class _BracketOnly(MarkerBracketingMixin):
     """auto_bracket without the Gemma model: marker + protect list + spaCy only.
     Used by bracket worker processes (cheap enough to run several in parallel)."""
@@ -598,11 +663,29 @@ def main() -> None:
         return plan
 
     plan = build_plan(args.rest_frac) if args.rest_frac is not None else None
+    OUT_SCHEMA = build_union_schema(files, src_dir, hf_hub_download)
+    print(f"[schema] unified output schema: {len(OUT_SCHEMA.names)} columns, "
+          f"{OUT_SCHEMA.field('messages').type}", flush=True)
 
     tr = Translator(max_new=args.max_new, engine=args.engine)
     stats = {"segments": 0, "rows": 0, "empty_out": 0}
     t_start = time.time()
     last_upload = time.time()
+
+    def commit_ops(ops, message: str, attempts: int = 3) -> bool:
+        """Create one batched commit (many files per commit = few commits/hour),
+        retrying on HF rate limits; returns True iff the commit landed."""
+        for attempt in range(attempts):
+            try:
+                api.create_commit(repo_id=DST_REPO, repo_type="dataset",
+                                  operations=ops, commit_message=message)
+                return True
+            except Exception as e:
+                print(f"[upload] attempt {attempt + 1}/{attempts} failed: "
+                      f"{type(e).__name__}", flush=True)
+                if attempt < attempts - 1:
+                    time.sleep(300)
+        return False
 
     def upload_checkpoint(force: bool = False) -> None:
         nonlocal last_upload
@@ -610,30 +693,49 @@ def main() -> None:
             return
         if not force and time.time() - last_upload < CHECKPOINT_SECS:
             return
-        uploaded_any = False
-        for rel, st in progress.data["shards"].items():
-            subset = Path(rel).parent.name
-            for pi in range(st["parts"]):
-                if pi in st["uploaded_parts"]:
-                    continue
-                p = out_dir / subset / f"{Path(rel).name}.part-{pi:05d}.parquet"
-                if not p.exists():
-                    continue
-                api.upload_file(path_or_fileobj=str(p),
-                                path_in_repo=f"_parts/{subset}/{p.name}",
-                                repo_id=DST_REPO, repo_type="dataset")
-                st["uploaded_parts"].append(pi)
-                uploaded_any = True
-        progress.save()
-        if uploaded_any or force:
-            api.upload_file(path_or_fileobj=str(progress.path), path_in_repo="progress.json",
-                            repo_id=DST_REPO, repo_type="dataset")
-        last_upload = time.time()
-        rate = stats["rows"] / max(1e-9, time.time() - t_start)
-        hit = tr.cache_hits / max(1, tr.cache_hits + tr.cache_misses)
-        print(f"[ckpt] rows={stats['rows']} segs={stats['segments']} "
-              f"rate={rate:.1f} rows/s cache_hit={hit:.0%} repaired={tr.tags_repaired} "
-              f"elapsed={(time.time()-t_start)/60:.0f}min", flush=True)
+        try:
+            from huggingface_hub import CommitOperationAdd
+
+            pending: List[Tuple[str, int]] = []
+            ops: List[object] = []
+            for rel, st in progress.data["shards"].items():
+                subset = Path(rel).parent.name
+                for pi in range(st.get("parts", 0)):
+                    if pi in st.get("uploaded_parts", []):
+                        continue
+                    p = out_dir / subset / f"{Path(rel).name}.part-{pi:05d}.parquet"
+                    if not p.exists():
+                        continue
+                    ops.append(CommitOperationAdd(path_in_repo=f"_parts/{subset}/{p.name}",
+                                                  path_or_fileobj=str(p)))
+                    pending.append((rel, pi))
+            ops.append(CommitOperationAdd(path_in_repo="progress.json",
+                                          path_or_fileobj=str(progress.path)))
+            ok = True
+            for g0 in range(0, len(ops), 50):        # chunk big checkpoints
+                if not commit_ops(ops[g0:g0 + 50],
+                                  f"checkpoint {time.strftime('%H:%M')} rows={stats['rows']}"):
+                    ok = False
+                    break
+            if ok:
+                for rel, pi in pending:
+                    st = progress.data["shards"][rel]
+                    if pi not in st["uploaded_parts"]:
+                        st["uploaded_parts"].append(pi)
+                progress.save()
+                rate = stats["rows"] / max(1e-9, time.time() - t_start)
+                hit = tr.cache_hits / max(1, tr.cache_hits + tr.cache_misses)
+                print(f"[ckpt] rows={stats['rows']} segs={stats['segments']} "
+                      f"rate={rate:.1f} rows/s cache_hit={hit:.0%} "
+                      f"repaired={tr.tags_repaired} pushed={len(pending)} "
+                      f"elapsed={(time.time()-t_start)/60:.0f}min", flush=True)
+            else:
+                print("[upload] checkpoint incomplete; retrying next cycle", flush=True)
+        except Exception as e:
+            print(f"[upload] checkpoint failed ({type(e).__name__}); "
+                  f"retrying next cycle", flush=True)
+        finally:
+            last_upload = time.time()
 
     def finalize_shard(rel: str, schema: pa.Schema) -> None:
         st = progress.get(rel, 0)
@@ -649,7 +751,7 @@ def main() -> None:
                                 filename=f"_parts/{subset}/{p.name}",
                                 local_dir=str(WORK / "parts_dl"))
                 p = WORK / "parts_dl" / f"_parts/{subset}/{p.name}"
-            tables.append(pq.read_table(p))
+            tables.append(normalize_to_schema(pq.read_table(p), OUT_SCHEMA))
         tbl = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
         # crash-resume can re-translate a block; drop duplicate rows by id
         if "id" in tbl.column_names:
@@ -666,15 +768,35 @@ def main() -> None:
         if not args.no_upload:
             api.upload_file(path_or_fileobj=str(dest), path_in_repo=rel,
                             repo_id=DST_REPO, repo_type="dataset")
+        if not args.no_upload:
+            try:
+                from huggingface_hub import CommitOperationAdd
+
+                if not commit_ops([CommitOperationAdd(path_in_repo=rel,
+                                                      path_or_fileobj=str(dest))],
+                                  f"final {rel} ({tbl.num_rows} rows)"):
+                    st["final"] = False          # retry consolidation on next resume
+                    progress.save()
+                    print(f"[final] upload of {rel} failed; will retry on resume", flush=True)
+                    return
+            except Exception as e:
+                print(f"[final] upload failed ({type(e).__name__}); will retry on resume",
+                      flush=True)
+                st["final"] = False
+                progress.save()
+                return
         st["final"] = True
         progress.save()
         if not args.no_upload:
-            for pi in range(st["parts"]):
-                try:
-                    api.delete_file(path_in_repo=f"_parts/{subset}/{name}.part-{pi:05d}.parquet",
-                                    repo_id=DST_REPO, repo_type="dataset")
-                except Exception:
-                    pass
+            try:
+                from huggingface_hub import CommitOperationDelete
+
+                del_ops = [CommitOperationDelete(
+                    path_in_repo=f"_parts/{subset}/{name}.part-{pi:05d}.parquet")
+                    for pi in range(st["parts"])]
+                commit_ops(del_ops, f"cleanup parts for {rel}")
+            except Exception as e:
+                print(f"[final] part cleanup skipped ({type(e).__name__})", flush=True)
         print(f"[final] {rel}: {tbl.num_rows} rows", flush=True)
 
     for rel in files:
@@ -720,7 +842,7 @@ def main() -> None:
             nonlocal part_rows, part_idx
             if not part_rows:
                 return
-            tbl = pa.Table.from_pylist(part_rows, schema=out_schema)
+            tbl = pa.Table.from_pylist(part_rows, schema=OUT_SCHEMA)
             p = out_dir / subset / f"{Path(rel).name}.part-{part_idx:05d}.parquet"
             tmp = p.with_suffix(".tmp")
             pq.write_table(tbl, tmp, row_group_size=256)
@@ -784,15 +906,15 @@ def main() -> None:
                     for mi, m in enumerate(msgs):
                         content = m.get("content")
                         if (ri, mi) in seg_cache:
-                            new_msgs.append({
-                                "role": m.get("role"),
-                                "content": "".join(c for _, c in seg_cache[(ri, mi)])})
+                            new_m = dict(m)
+                            new_m["content"] = "".join(c for _, c in seg_cache[(ri, mi)])
+                            new_msgs.append(new_m)
                         else:
-                            new_msgs.append({"role": m.get("role"), "content": content})
+                            new_msgs.append(dict(m))
                     row["messages"] = new_msgs
                     row["conversations"] = derive_conversations(
                         msgs, row.get("conversations"), new_msgs)
-                part_rows.append(row)
+                part_rows.append({n: row.get(n) for n in OUT_SCHEMA.names})
                 stats["rows"] += 1
                 if len(part_rows) >= CHECKPOINT_ROWS:
                     flush_part()
