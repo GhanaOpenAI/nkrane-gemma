@@ -35,9 +35,15 @@ Key properties:
   translated once; greedy decoding makes this safe.
 - **ghana_chat tool context stays English** — retrieved search reports
   (`tool` turns) are context, not model speech, and are never translated.
+- **One canonical format** — OpenAI-style `messages`
+  (`role`/`content`, `reasoning_content` preserved) carries system prompts,
+  tool calls and tool turns; `messages_en` is the English source. ShareGPT
+  `conversations` duplicates are dropped.
+- **Assistant turns only** — user/system/tool inputs and reasoning stay
+  English; only assistant content is translated.
 - **Unified schema** — every output file shares one schema (the union of the
-  source subsets' columns plus `messages_en`/`conversations_en`; fields a
-  subset lacks stay null) so the HF viewer loads all subsets as one split.
+  source subsets' columns plus `messages_en`; fields a subset lacks stay
+  null) so the HF viewer loads all subsets as one split.
 - **Dual columns** — only `messages` is translated; the output keeps the
   source as `messages_en` / `conversations_en` alongside the translated
   `messages` / `conversations` (derived 1:1); all other columns verbatim.

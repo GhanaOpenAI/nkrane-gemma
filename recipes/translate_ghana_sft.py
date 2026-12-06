@@ -242,9 +242,15 @@ def build_union_schema(files: List[str], src_dir: Path, hf_hub_download) -> "pa.
             else:
                 fields.append((f.name, f.type))
     types = dict(fields)
-    fields.append(("messages_en", types["messages"]))
-    fields.append(("conversations_en", types["conversations"]))
-    return pa.schema([pa.field(n, t, nullable=True) for n, t in fields])
+    # one canonical format: OpenAI-style messages (role/content/reasoning_content),
+    # with the English parallel as messages_en; ShareGPT duplicates are dropped
+    base = [(n, t) for n, t in fields if n not in ("conversations", "conversations_en")]
+    out: List[Tuple[str, object]] = []
+    for n, t in base:
+        out.append((n, t))
+        if n == "messages":
+            out.append(("messages_en", types["messages"]))
+    return pa.schema([pa.field(n, t, nullable=True) for n, t in out])
 
 
 def normalize_to_schema(tbl: "pa.Table", out_schema: "pa.Schema") -> "pa.Table":
@@ -256,6 +262,27 @@ def normalize_to_schema(tbl: "pa.Table", out_schema: "pa.Schema") -> "pa.Table":
     except Exception:
         rows = [{n: r.get(n) for n in out_schema.names} for r in tbl.to_pylist()]
         return pa.Table.from_pylist(rows, schema=out_schema)
+
+
+def restore_inputs(tbl: "pa.Table") -> Tuple["pa.Table", int]:
+    """Inputs stay English: non-assistant message contents are restored from
+    `messages_en` (system/user/tool turns; reasoning_content is a message
+    field we never translate). Assistant turns keep their Twi translation."""
+    if "messages_en" not in tbl.column_names:
+        return tbl, 0
+    msgs = tbl.column("messages").to_pylist()
+    en = tbl.column("messages_en").to_pylist()
+    changed = 0
+    for m, me in zip(msgs, en):
+        for j in range(min(len(m), len(me or []))):
+            if (m[j].get("role") != "assistant"
+                    and me[j].get("content") != m[j].get("content")):
+                m[j]["content"] = me[j].get("content")
+                changed += 1
+    if changed:
+        tbl = tbl.set_column(tbl.column_names.index("messages"), "messages",
+                              pa.array(msgs, type=tbl.schema.field("messages").type))
+    return tbl, changed
 
 
 class _BracketOnly(MarkerBracketingMixin):
@@ -762,6 +789,10 @@ def main() -> None:
                 print(f"[final] {rel}: dropping {tbl.num_rows - len(keep_idx)} duplicate rows",
                       flush=True)
                 tbl = tbl.take(keep_idx)
+        tbl, restored = restore_inputs(tbl)
+        if restored:
+            print(f"[final] {rel}: restored {restored} input turns to English",
+                  flush=True)
         dest = final_dir / subset / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(tbl, dest, row_group_size=256)
@@ -821,8 +852,6 @@ def main() -> None:
         out_schema = extend_schema(schema)
         rows_done = st["rows_done"]
         pinfo = (plan["shards"].get(rel) if plan else None) or {"mode": "all"}
-        # ghana_chat tool messages are retrieved search context: keep English
-        keep_tool_english = "/ghana_chat/" in rel
 
         def keep_src(src_r: int) -> bool:
             if pinfo.get("mode") != "sample":
@@ -879,7 +908,10 @@ def main() -> None:
                     content = m.get("content")
                     if not (isinstance(content, str) and content):
                         continue
-                    if keep_tool_english and m.get("role") == "tool":
+                    # inputs stay English: only assistant (output) turns are
+                    # translated. system/user/tool contents and reasoning_content
+                    # are copied through from the source untouched.
+                    if m.get("role") != "assistant":
                         continue
                     if _alpha_count(content) < MIN_ALPHA:
                         continue
@@ -901,7 +933,6 @@ def main() -> None:
                 if msgs:
                     # keep the untranslated source alongside the translation
                     row["messages_en"] = msgs
-                    row["conversations_en"] = row.get("conversations")
                     new_msgs = []
                     for mi, m in enumerate(msgs):
                         content = m.get("content")
@@ -912,8 +943,6 @@ def main() -> None:
                         else:
                             new_msgs.append(dict(m))
                     row["messages"] = new_msgs
-                    row["conversations"] = derive_conversations(
-                        msgs, row.get("conversations"), new_msgs)
                 part_rows.append({n: row.get(n) for n in OUT_SCHEMA.names})
                 stats["rows"] += 1
                 if len(part_rows) >= CHECKPOINT_ROWS:
